@@ -59,8 +59,8 @@ if [ "$MODE" = "setup" ]; then
     say ">>> Below, the Codex tool prints a web address and a one-time code. Open the address on your phone, sign in to ChatGPT, enter the code. This job waits up to 15 minutes. <<<"
     wcodex timeout 900 codex login --device-auth </dev/null || fail "sign-in by code did not complete (not approved in time, or device-code sign-in is switched off for this ChatGPT account)."
     sudo test -s "$WH/auth.json" || fail "sign-in finished but no credential file was written."
-    mode_ok="$(sudo cat "$WH/auth.json" | python3 -c 'import json,sys; d=json.load(sys.stdin); t=d.get("tokens") or {}; print("ok" if (t.get("refresh_token") and not d.get("OPENAI_API_KEY")) else "bad")' 2>/dev/null || echo bad)"
-    [ "$mode_ok" = "ok" ] || fail "the stored sign-in is not a ChatGPT-plan sign-in with a refresh token; nothing saved."
+    sudo grep -q '"refresh_token"' "$WH/auth.json" || say "WARNING: the sign-in file has no refresh token; it may stop working after some days"
+    if sudo grep -Eq '"OPENAI_API_KEY"[[:space:]]*:[[:space:]]*"' "$WH/auth.json"; then fail "this is an API-key sign-in (billed), not a ChatGPT-plan sign-in; nothing saved."; fi
     sudo cat "$WH/auth.json" | put_secret CODEX_AUTH_JSON "$ENGINE_REPO"; before="$(auth_sha)"
   fi
   if [ -z "${SEAL_MASTER_KEY:-}" ]; then openssl rand -hex 32 | put_secret SEAL_MASTER_KEY "$ENGINE_REPO"; else say "sealing master key already stored; keeping it"; fi
