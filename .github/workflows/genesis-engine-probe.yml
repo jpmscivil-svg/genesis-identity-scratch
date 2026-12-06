@@ -22,10 +22,9 @@ jobs:
           out="$GITHUB_WORKSPACE/genesis-engine/probe/result.txt"
           {
             echo "run_id=$GITHUB_RUN_ID started=$(date -u +%FT%TZ)"
-            echo "=== 3. production runner script, run mode, against this scratch queue (fake codex, dummy sign-in)"
-            sudo mkdir -p /opt/fake && sudo cp genesis-engine/probe/fake-codex /opt/fake/codex && sudo chmod 755 /opt/fake/codex
+            echo "=== 4. production runner script, SETUP mode, real codex install by the script itself, 20 s sign-in window (nobody approves)"
             cp genesis-engine/engine/gee.py genesis-engine/engine/gee-ci.sh "$RUNNER_TEMP/"
-            PATH="/opt/fake:$PATH" MODE=run ENGINE_TOKEN="$GH_TOKEN_IN" CODEX_AUTH_JSON='{"dummy":true}' SEAL_MASTER_KEY=CANARY-seal GEE_QUEUE_REPO="$GITHUB_REPOSITORY" GEE_QUEUE_BRANCH="$GITHUB_REF_NAME" GEE_QUEUE_DIR=genesis-engine/queue GEE_PROBE_QUEUE=/nonexistent bash "$RUNNER_TEMP/gee-ci.sh" 2>&1 | tail -40
+            MODE=setup GEE_LOGIN_TIMEOUT=20 ENGINE_TOKEN="$GH_TOKEN_IN" GEE_QUEUE_REPO="$GITHUB_REPOSITORY" GEE_QUEUE_BRANCH="$GITHUB_REF_NAME" GEE_QUEUE_DIR=genesis-engine/queue bash "$RUNNER_TEMP/gee-ci.sh" 2>&1 | sed -E 's/[A-Z0-9]{4,5}-[A-Z0-9]{4,6}/XXXX-XXXXX(code hidden)/g' | tail -30
             echo "exit=${PIPESTATUS[0]}"
             echo "finished=$(date -u +%FT%TZ)"
           } > "$out" 2>&1 || true

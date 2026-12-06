@@ -22,8 +22,12 @@ fail() { echo "::error::$*"; say "FAILED: $*"; exit 1; }
 say "mode=$MODE engine_repo=$ENGINE_REPO queue=$QUEUE_REPO@$QUEUE_BRANCH"
 id "$W" >/dev/null 2>&1 || sudo useradd -m -s /bin/bash "$W"
 if sudo -n -u "$W" sudo -n true 2>/dev/null; then fail "worker account has sudo rights; refusing to continue"; fi
-command -v codex >/dev/null 2>&1 || npm install -g "@openai/codex@$CODEX_VERSION" >/dev/null 2>&1 || sudo npm install -g "@openai/codex@$CODEX_VERSION" >/dev/null
+# Install with a normal umask: this script runs with umask 077, and files installed that way would be
+# unreadable by the worker account ("Permission denied" when the worker starts codex).
+command -v codex >/dev/null 2>&1 || (umask 022; npm install -g "@openai/codex@$CODEX_VERSION" >/dev/null 2>&1 || sudo npm install -g "@openai/codex@$CODEX_VERSION" >/dev/null)
 say "codex: $(codex --version 2>&1 | head -1)"
+sudo -n -u "$W" -H env -i PATH="$PATH" HOME="/home/$W" codex --version >/dev/null 2>&1 || fail "the worker account cannot start codex (file permissions); nothing was attempted"
+say "worker account can start codex"
 sudo -u "$W" -H mkdir -p "$WH"
 printf 'cli_auth_credentials_store = "file"\n' | sudo -u "$W" -H tee "$WH/config.toml" >/dev/null
 wcodex() { sudo -n -u "$W" -H env -i PATH="$PATH" HOME="/home/$W" CODEX_HOME="$WH" LANG=C.UTF-8 "$@"; }
@@ -57,7 +61,7 @@ if [ "$MODE" = "setup" ]; then
   else
     say "No Codex sign-in stored yet. Starting sign-in by code."
     say ">>> Below, the Codex tool prints a web address and a one-time code. Open the address on your phone, sign in to ChatGPT, enter the code. This job waits up to 15 minutes. <<<"
-    wcodex timeout 900 codex login --device-auth </dev/null || fail "sign-in by code did not complete (not approved in time, or device-code sign-in is switched off for this ChatGPT account)."
+    wcodex timeout "${GEE_LOGIN_TIMEOUT:-900}" codex login --device-auth </dev/null || fail "sign-in by code did not complete (not approved in time, or device-code sign-in is switched off for this ChatGPT account)."
     sudo test -s "$WH/auth.json" || fail "sign-in finished but no credential file was written."
     sudo grep -q '"refresh_token"' "$WH/auth.json" || say "WARNING: the sign-in file has no refresh token; it may stop working after some days"
     if sudo grep -Eq '"OPENAI_API_KEY"[[:space:]]*:[[:space:]]*"' "$WH/auth.json"; then fail "this is an API-key sign-in (billed), not a ChatGPT-plan sign-in; nothing saved."; fi
