@@ -1,0 +1,21 @@
+name: gee-ring
+# Genesis Execution Engine doorbell. A Claude thread pushes any file under genesis-engine/ring/ on this branch
+# after adding a request to the private queue. This asks the founder-only engine repository to run.
+# The token can only start that workflow: it cannot read the engine's secrets or change its code.
+on:
+  push:
+    branches: [ "claude/project-thread-ghm6u6" ]
+    paths: [ "genesis-engine/ring/**" ]
+permissions: {}
+jobs:
+  ring:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: ring the engine
+        env:
+          GH_TOKEN: ${{ secrets.GEE_DOORBELL_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then echo "::error::GEE_DOORBELL_TOKEN is not set in this repository yet"; exit 1; fi
+          gh api -X POST repos/jpmscivil-svg/genesis-engine/actions/workflows/engine.yml/dispatches -f ref=main -f "inputs[mode]=run"
+          echo "engine asked to run at $(date -u +%FT%TZ)"

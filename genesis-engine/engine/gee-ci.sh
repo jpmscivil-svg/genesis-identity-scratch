@@ -6,8 +6,9 @@
 set -euo pipefail
 umask 077
 MODE="${MODE:-run}"
-QUEUE_REPO="${GEE_QUEUE_REPO:-jpmscivil-svg/genesis-verify}"
-QUEUE_BRANCH="${GEE_QUEUE_BRANCH:-gee-queue}"
+QUEUE_REPO="${GEE_QUEUE_REPO:?}"
+QUEUE_BRANCH="${GEE_QUEUE_BRANCH:?}"
+QUEUE_DIR="${GEE_QUEUE_DIR:-gee-queue}"
 ENGINE_REPO="${GITHUB_REPOSITORY:?}"
 CODEX_VERSION="${GEE_CODEX_VERSION:-0.174.0}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -63,7 +64,6 @@ if [ "$MODE" = "setup" ]; then
     sudo cat "$WH/auth.json" | put_secret CODEX_AUTH_JSON "$ENGINE_REPO"; before="$(auth_sha)"
   fi
   if [ -z "${SEAL_MASTER_KEY:-}" ]; then openssl rand -hex 32 | put_secret SEAL_MASTER_KEY "$ENGINE_REPO"; else say "sealing master key already stored; keeping it"; fi
-  if [ -n "${DOORBELL_TOKEN:-}" ]; then printf '%s' "$DOORBELL_TOKEN" | put_secret GEE_DOORBELL_TOKEN "$QUEUE_REPO"; else say "WARNING: DOORBELL_TOKEN secret missing; Claude cannot start the engine until it is added and setup is run again"; fi
   githdr; git ls-remote --exit-code "https://github.com/$QUEUE_REPO" "refs/heads/$QUEUE_BRANCH" >/dev/null 2>&1 && say "queue branch reachable" || say "WARNING: cannot read $QUEUE_REPO@$QUEUE_BRANCH with ENGINE_TOKEN (needs 'Contents: read and write' on $QUEUE_REPO)"
   smoke || { save_auth_if_changed "$before"; fail "setup stored the secrets but the OpenAI smoke test failed"; }
   save_auth_if_changed "$before"
@@ -85,9 +85,35 @@ git -C "$work/q" config user.name "genesis-engine[bot]"; git -C "$work/q" config
 export GEE_WORKER_USER="$W" GEE_WORKER_CODEX_HOME="$WH" GEE_WORKER_PATH="$PATH"
 export GEE_CUSTODY="founder-only repository secret in $ENGINE_REPO; Claude has no access to that repository"
 rc=0
-python3 "$HERE/gee.py" run --queue "$work/q/queue" --executor codex --max-parallel "${GEE_PARALLEL:-2}" --drain \
+python3 "$HERE/gee.py" run --queue "$work/q/$QUEUE_DIR" --executor codex --max-parallel "${GEE_PARALLEL:-2}" --drain \
   --branch "$QUEUE_BRANCH" --worker-id "gha-${GITHUB_RUN_ID:-0}-${GITHUB_RUN_ATTEMPT:-0}" --run-id "${GITHUB_RUN_ID:-0}" || rc=$?
 save_auth_if_changed "$before" || true
-sudo rm -f "$WH/auth.json"; rm -rf "$work"
+sudo rm -f "$WH/auth.json"
+# Receipt comment on the queue pull request (this is what wakes the Claude thread). Built from git, not memory.
+git -C "$work/q" fetch -q origin "$QUEUE_BRANCH" && git -C "$work/q" reset -q --hard "origin/$QUEUE_BRANCH" || true
+RUN="${GITHUB_RUN_ID:-0}" RC="$rc" python3 - "$work/q/$QUEUE_DIR" > "$work/comment.md" <<'PY' || true
+import glob, json, os, sys
+run, n = os.environ["RUN"], 0
+print("genesis-engine receipt\n")
+for f in sorted(glob.glob(os.path.join(sys.argv[1], "receipts", "*.json"))):
+    try:
+        j = json.load(open(f))
+    except (OSError, ValueError):
+        continue
+    if str(j.get("run_id")) != run:
+        continue
+    n += 1
+    code = (j.get("diagnostic") or {}).get("code")
+    u = j.get("usage") or {}
+    print("- `%s` %s: **%s** (attempt %s, worker %s, %s s, tokens in/out %s/%s)%s" % (
+        j.get("id"), j.get("type"), j.get("status"), j.get("attempt"), j.get("executor"), j.get("run_s"),
+        u.get("input_tokens"), u.get("output_tokens"), " code `%s`" % code if code else ""))
+if not n:
+    print("- no job finished in this run")
+print("\nengine run %s, exit code %s" % (run, os.environ["RC"]))
+PY
+pr="$(GH_TOKEN="$ENGINE_TOKEN" gh api "repos/$QUEUE_REPO/pulls?head=${QUEUE_REPO%%/*}:${QUEUE_BRANCH}&state=open" --jq '.[0].number // empty' 2>/dev/null || true)"
+if [ -n "$pr" ] && [ -s "$work/comment.md" ]; then GH_TOKEN="$ENGINE_TOKEN" gh api "repos/$QUEUE_REPO/issues/$pr/comments" -F body=@"$work/comment.md" --silent && say "receipt comment posted on pull request $pr" || say "WARNING: could not post the receipt comment"; fi
+rm -rf "$work"
 say "engine exit code $rc"
 exit "$rc"
