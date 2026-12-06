@@ -1,0 +1,1 @@
+{"id": "Q20261206T234900Z-eff6", "created_at": "2026-12-06T23:49:00Z", "requested_by": "claude:thread Build the Genesis Execution Engine (v0.4 bench)", "type": "synthetic_task", "payload": "x", "work_s": 1, "depends_on": ["Q20261206T234858Z-b120"]}
