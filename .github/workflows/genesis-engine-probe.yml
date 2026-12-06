@@ -24,14 +24,10 @@ jobs:
             npm install -g @openai/codex 2>&1 | tail -3
             echo "install_seconds=$(( $(date +%s) - t0 ))"
             codex --version
-            echo "--- codex exec --help"
-            codex exec --help 2>&1 | head -80
-            echo "--- codex exec without credentials"
-            mkdir -p /tmp/w && cd /tmp/w
-            timeout 60 codex exec --json --skip-git-repo-check --sandbox read-only "Reply with the single word PONG." > /tmp/exec.out 2> /tmp/exec.err
-            echo "exit=$?"
-            echo "stdout:"; head -c 3000 /tmp/exec.out
-            echo "stderr:"; head -c 3000 /tmp/exec.err
+            echo "--- codex login --help"
+            codex login --help 2>&1 | head -60
+            echo "--- codex --help"
+            codex --help 2>&1 | head -60
             echo "--- login status"
             codex login status 2>&1 | head -5; echo "exit=$?"
             echo "finished=$(date -u +%FT%TZ)"
