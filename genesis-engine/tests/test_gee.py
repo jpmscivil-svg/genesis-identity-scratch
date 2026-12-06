@@ -41,6 +41,7 @@ class Base(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="gee-test-")
         self.addCleanup(shutil.rmtree, self.tmp, True)
         env = {k: v for k, v in os.environ.items() if k not in ("SEAL_MASTER_KEY", "GEE_CUSTODY", "GEE_CODEX_MODEL")}
+        env["GEE_TEST_MODE"] = "1"
         p = mock.patch.dict(os.environ, env, clear=True)
         p.start()
         self.addCleanup(p.stop)
@@ -204,11 +205,12 @@ class ClaimTests(Base):
         self.assertEqual(len(self.ledger(rid)), 1, "side effect counted exactly once")
 
     def test_04_fencing(self):
-        rid = self.submit(self.req("synthetic_task", work_s=3, payload="p", lease_s=1))
+        rid = self.submit(self.req("synthetic_task", work_s=0, payload="p", lease_s=2,
+                                   test_hooks={"work_s_on_attempt": {"1": 4}}))
         a, b, res = self.clone("a"), self.clone("b"), {}
         ta = threading.Thread(target=lambda: res.update(A=self.work(a, worker_id="A", drain=False)))
         ta.start()
-        time.sleep(1.6)                           # A's lease has expired while A is still working
+        time.sleep(2.6)                           # A's lease has expired while A is still working
         res["B"] = self.work(b, worker_id="B")
         ta.join()
         rec = self.receipt(rid)
@@ -340,7 +342,8 @@ class SealTests(Base):
         self.assertEqual(hashlib.sha256(blob).hexdigest(), c["E"])
         self.assertEqual(hashlib.sha256(plain).hexdigest(), c["P"])
         self.assertIn(gee.STUB_MARKER.encode(), plain, "marker really is part of the sealed plaintext")
-        self.assertEqual(c["calibration"], {"good": "pass", "bad": "fail", "tests_count": 3})
+        self.assertEqual({k: c["calibration"][k] for k in ("good", "bad", "tests_count", "bad_failures")},
+                         {"good": "pass", "bad": "fail", "tests_count": 3, "bad_failures": 1})
         self.assertEqual((c["custody"], c["cipher"], c["bytes"], c["request_id"], c["sealed_by"]),
                          ("unit-test custody", gee.CIPHER, len(blob), rid, "W"))
         self.assertRegex(c["nonce"], r"^[0-9a-f]{16}$")
@@ -516,8 +519,6 @@ class CodexTests(Base):
             self.assertEqual(gee.resolve_executor("auto").name, "codex")
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class CodexReviewRequestTest(unittest.TestCase):
@@ -531,6 +532,8 @@ class CodexReviewRequestTest(unittest.TestCase):
 
         def fake(method, path, body=None):
             calls.append((method, path, body))
+            if path == "/user":
+                return {"login": "founder"}
             if "/pulls/" in path:
                 return pulls
             if "/commits/" in path:
@@ -541,7 +544,8 @@ class CodexReviewRequestTest(unittest.TestCase):
         old, gee.github_api = gee.github_api, fake
         os.environ["GEE_REVIEW_REPOS"] = allowed
         try:
-            return gee.h_codex_review(None, job, None, None, None), calls
+            claim = {"lease_expires_at": gee.ts(gee.now() + gee.dt.timedelta(seconds=900))}
+            return gee.h_codex_review(None, job, claim, None, None), calls
         finally:
             gee.github_api = old
             os.environ.pop("GEE_REVIEW_REPOS", None)
@@ -558,9 +562,22 @@ class CodexReviewRequestTest(unittest.TestCase):
         self.assertTrue(out["result"]["posted"])
 
     def test_no_duplicate_after_head(self):
-        out, calls = self.run_job(self.job(), comments=[{"id": 5, "body": "@codex review", "created_at": "2026-12-06T21:00:00Z"}])
+        out, calls = self.run_job(self.job(), comments=[{"id": 5, "body": "@codex review", "created_at": "2026-12-06T21:00:00Z",
+                                                                 "user": {"login": "founder"}}])
         self.assertFalse(out["result"]["posted"])
         self.assertEqual([c for c in calls if c[0] != "GET"], [])
+
+    def test_agent_account_request_does_not_count(self):
+        # Codex ignores "@codex review" from the agent account, so such a comment must not suppress a real one.
+        out, _ = self.run_job(self.job(), comments=[{"id": 5, "body": "@codex review", "created_at": "2026-12-06T21:00:00Z",
+                                                     "user": {"login": "sixstiches"}}])
+        self.assertTrue(out["result"]["posted"])
+
+    def test_api_allow_list(self):
+        import gee
+        for m, p in (("POST", "/repos/o/r/pulls/7/reviews"), ("PUT", "/repos/o/r/pulls/7/merge"), ("DELETE", "/repos/o/r")):
+            with self.assertRaises(gee.EngineFault):
+                gee.github_api(m, p, {})
 
     def test_older_request_does_not_count(self):
         out, _ = self.run_job(self.job(), comments=[{"id": 5, "body": "@codex review", "created_at": "2026-12-06T19:00:00Z"}])
@@ -576,3 +593,88 @@ class CodexReviewRequestTest(unittest.TestCase):
             with self.assertRaises(gee.JobFinal) as cm:
                 self.run_job(job, **kw)
             self.assertEqual(cm.exception.diag["code"], code)
+
+
+class HardeningV04Test(Base):
+    """Fixes for the Codex security review Q20261206T230919Z-052f."""
+
+    def test_production_refuses_test_hooks_and_bad_bounds(self):
+        with mock.patch.dict(os.environ, {"GEE_TEST_MODE": "0"}):
+            base = {"id": "Q1", "created_at": "2026-12-06T00:00:00Z", "requested_by": "x", "type": "ping"}
+            self.assertIn("test mode", gee.validate("Q1", dict(base, test_hooks={})))
+            self.assertIn("between", gee.validate("Q1", dict(base, lease_s=1)))
+            self.assertIn("itself", gee.validate("Q1", dict(base, depends_on=["Q1"])))
+            self.assertIsNone(gee.validate("Q1", dict(base)))
+
+    def test_dependency_cycle_is_blocked(self):
+        a = self.req("synthetic_task", work_s=0, payload=1)
+        b = self.req("synthetic_task", work_s=0, payload=2)
+        a["depends_on"], b["depends_on"] = [b["id"]], [a["id"]]
+        self.submit(a)
+        self.submit(b)
+        self.work(self.clone("w"))
+        for r in (a, b):
+            rec = self.receipt(r["id"])
+            self.assertEqual((rec["status"], rec["diagnostic"]["code"]), ("blocked", "DEPENDENCY_CYCLE"))
+
+    def test_queue_symlink_refused(self):
+        q = os.path.join(self.tmp, "q")
+        os.makedirs(os.path.join(q, "receipts"))
+        os.symlink(os.path.join(self.tmp), os.path.join(q, "artifacts"))
+        with self.assertRaises(gee.EngineFault):
+            gee.safe_write(q, "artifacts/x.json", b"{}")
+        gee.safe_write(q, "receipts/ok.json", b"{}")
+        os.symlink(os.path.join(self.tmp, "victim"), os.path.join(q, "receipts", "evil.json"))
+        with self.assertRaises(gee.EngineFault):
+            gee.safe_write(q, "receipts/evil.json", b"{}")
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "victim")))
+
+    def test_openssl_fd_compatible_with_v03_env_encryption(self):
+        r = subprocess.run(["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "200000", "-md", "sha256", "-salt",
+                            "-pass", "env:GEE_PASS"], input=b"hello", capture_output=True,
+                           env={"PATH": os.environ["PATH"], "GEE_PASS": "abc123"})
+        self.assertEqual(gee.openssl_crypt(r.stdout, "abc123", decrypt=True), b"hello")
+        blob = gee.openssl_crypt(b"world", "k" * 64)
+        self.assertEqual(gee.openssl_crypt(blob, "k" * 64, decrypt=True), b"world")
+        self.assertIsNone(gee.openssl_crypt(blob, "wrong", decrypt=True))
+
+    def _bundle(self, good, bad, tests=None):
+        d = os.path.join(tempfile.mkdtemp(dir=self.tmp), "bundle")
+        gee.write_bytes(os.path.join(d, "tests", "test_sealed.py"), (tests or
+            "import unittest\nfrom candidate import f\n\nclass T(unittest.TestCase):\n"
+            "    def test_a(self):\n        self.assertEqual(f(2), 4)\n\n    def test_b(self):\n        self.assertEqual(f(3), 6)\n").encode())
+        gee.write_bytes(os.path.join(d, "calibration", "good.py"), good.encode())
+        gee.write_bytes(os.path.join(d, "calibration", "bad.py"), bad.encode())
+        return d
+
+    def test_calibration_rejects_import_error_mutant_and_accepts_real_one(self):
+        good = "def f(x):\n    return 2 * x\n"
+        ok = gee.calibrate(self._bundle(good, "def f(x):\n    return x + 2\n"))
+        self.assertEqual((ok["tests_count"], ok["bad_failures"]), (2, 1))
+        for bad in ("import nonexistent_module_xyz\ndef f(x):\n    return 0\n", "def g(x):\n    return 0\n"):
+            with self.assertRaises(gee.JobFinal) as cm:
+                gee.calibrate(self._bundle(good, bad))
+            self.assertEqual(cm.exception.diag["code"], "CALIBRATION_FAILED")
+
+    def test_bundle_rejects_links(self):
+        d = self._bundle("def f(x):\n    return 2 * x\n", "def f(x):\n    return x\n")
+        os.symlink("/etc/hostname", os.path.join(d, "calibration", "extra.py"))
+        with self.assertRaises(gee.ExecError):
+            gee.bundle_files(d)
+
+    def test_codex_refuses_without_worker_wall_in_production(self):
+        with mock.patch.dict(os.environ, {"GEE_TEST_MODE": "0"}):
+            os.environ.pop("GEE_WORKER_USER", None)
+            with self.assertRaises(gee.JobFinal) as cm:
+                gee.CodexExecutor().run({"id": "Q1", "type": "ping", "nonce": "n"}, self.tmp, 10)
+            self.assertEqual(cm.exception.diag["code"], "WORKER_WALL_MISSING")
+
+    def test_git_children_do_not_get_secrets(self):
+        with mock.patch.dict(os.environ, {"SEAL_MASTER_KEY": KEY, "REVIEW_TOKEN": "tok"}):
+            env = gee.git_env()
+        self.assertNotIn("SEAL_MASTER_KEY", env)
+        self.assertNotIn("REVIEW_TOKEN", env)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -15,33 +15,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { ref: "${{ github.ref_name }}" }
-      - name: probe
-        env:
-          GH_TOKEN_IN: ${{ github.token }}
+      - name: v0.4 wall probe (canaries only, no secrets exist here)
         run: |
-          out="$GITHUB_WORKSPACE/genesis-engine/probe/result.txt"
-          {
-            echo "run_id=$GITHUB_RUN_ID started=$(date -u +%FT%TZ)"
-            echo "=== 5. Codex sandbox on this runner, as an unprivileged worker account"
-            (umask 022; npm install -g @openai/codex@0.174.0 >/dev/null 2>&1); codex --version
-            sudo useradd -m -s /bin/bash gee-worker
-            codex sandbox --help 2>&1 | head -30
-            W() { sudo -n -u gee-worker -H env -i PATH="$PATH" HOME=/home/gee-worker "$@"; }
-            D=$(mktemp -d); chmod 777 "$D"; echo hello > "$D/in.txt"; chmod 644 "$D/in.txt"
-            echo "--- kernel.apparmor_restrict_unprivileged_userns=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>&1)"
-            echo "--- A: sandbox as worker, default kernel setting"
-            (cd "$D" && W timeout 30 codex sandbox linux --full-auto -- sh -c 'cat in.txt && echo w > out.txt && echo wrote' 2>&1 | tail -5); echo "exit=$?"
-            (cd "$D" && W timeout 30 codex sandbox linux -- sh -c 'cat in.txt' 2>&1 | tail -5); echo "exit=$?"
-            (cd "$D" && W timeout 30 codex sandbox -- sh -c 'cat in.txt' 2>&1 | tail -5); echo "exit=$?"
-            echo "--- B: after sysctl kernel.apparmor_restrict_unprivileged_userns=0"
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-            (cd "$D" && W timeout 30 codex sandbox linux --full-auto -- sh -c 'cat in.txt && echo w > out.txt && echo wrote' 2>&1 | tail -5); echo "exit=$?"
-            (cd "$D" && W timeout 30 codex sandbox linux -- sh -c 'cat in.txt' 2>&1 | tail -5); echo "exit=$?"
-            (cd "$D" && W timeout 30 codex sandbox -- sh -c 'cat in.txt' 2>&1 | tail -5); echo "exit=$?"
-            echo "--- C: as runner user, with sysctl"
-            (cd "$D" && timeout 30 codex sandbox linux -- sh -c 'cat in.txt' 2>&1 | tail -5); echo "exit=$?"
-            echo "finished=$(date -u +%FT%TZ)"
-          } > "$out" 2>&1 || true
-          cd "$GITHUB_WORKSPACE"
-          git config user.name "genesis-engine[bot]"; git config user.email "genesis-engine@users.noreply.github.com"
-          git add genesis-engine/probe/result.txt && git commit -m "genesis-engine probe result (run $GITHUB_RUN_ID)" && git pull -q --rebase && git push
+          set -o pipefail
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          for u in gee-worker gee-calib; do id $u >/dev/null 2>&1 || sudo useradd -m -s /bin/bash $u; sudo chmod 700 /home/$u; done
+          sudo -u gee-worker mkdir -p /home/gee-worker/.codex
+          echo '{"CANARY":"worker-auth"}' | sudo -u gee-worker tee /home/gee-worker/.codex/auth.json >/dev/null
+          sudo chmod 600 /home/gee-worker/.codex/auth.json
+          python3 genesis-engine/probe/wall_probe.py 2>&1 | tee "$RUNNER_TEMP/probe.txt"

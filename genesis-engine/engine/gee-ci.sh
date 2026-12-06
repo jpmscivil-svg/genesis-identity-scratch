@@ -21,7 +21,13 @@ fail() { echo "::error::$*"; say "FAILED: $*"; exit 1; }
 
 say "mode=$MODE engine_repo=$ENGINE_REPO queue=$QUEUE_REPO@$QUEUE_BRANCH"
 id "$W" >/dev/null 2>&1 || sudo useradd -m -s /bin/bash "$W"
-if sudo -n -u "$W" sudo -n true 2>/dev/null; then fail "worker account has sudo rights; refusing to continue"; fi
+C=gee-calib   # runs generated calibration tests: no network, no Codex sign-in, separate from the worker
+id "$C" >/dev/null 2>&1 || sudo useradd -m -s /bin/bash "$C"
+for u in "$W" "$C"; do
+  if sudo -n -u "$u" sudo -n true 2>/dev/null; then fail "account $u has sudo rights; refusing to continue"; fi
+done
+sudo chmod 700 "/home/$W" "/home/$C"
+command -v runuser >/dev/null && command -v unshare >/dev/null || fail "runuser/unshare missing on this runner"
 # Ubuntu 24.04 runners block unprivileged user namespaces by default, which stops Codex's own sandbox
 # (bubblewrap) from starting: Codex then cannot read or write its work folder. Allow them for this
 # throw-away machine so Codex's sandbox works inside the worker-account wall (two layers, not one).
@@ -92,7 +98,8 @@ git clone -q --branch "$QUEUE_BRANCH" "https://github.com/$QUEUE_REPO" "$work/q"
 printf '[http "https://github.com/"]\n\textraheader = %s\n' "$GIT_CONFIG_VALUE_0" >> "$work/q/.git/config"
 unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
 git -C "$work/q" config user.name "genesis-engine[bot]"; git -C "$work/q" config user.email "genesis-engine@users.noreply.github.com"
-export GEE_WORKER_USER="$W" GEE_WORKER_CODEX_HOME="$WH" GEE_WORKER_PATH="$PATH"
+export GEE_WORKER_USER="$W" GEE_CALIB_USER="$C" GEE_WORKER_CODEX_HOME="$WH" GEE_WORKER_PATH="$PATH"
+export GEE_FREEZE_AUTHORS="${GEE_FREEZE_AUTHORS:-}"   # set in the founder's workflow; empty = releases refused
 export GEE_REVIEW_REPOS="${GEE_REVIEW_REPOS:-}"
 export GEE_CUSTODY="founder-only repository secret in $ENGINE_REPO; Claude has no access to that repository"
 rc=0

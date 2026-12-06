@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Genesis Execution Engine (GEE) v0.1.
+"""Genesis Execution Engine (GEE) v0.4.
 
 A job queue that lives in a directory of a git repository. `git push` atomicity is
 the lock. The engine does all deterministic administration (claiming, hashing,
@@ -7,7 +7,7 @@ sealing, receipts); only the reasoning step is delegated to an executor.
 Python 3 stdlib only, plus the `git` and `openssl` binaries.
 """
 import argparse, datetime as dt, hashlib, hmac, io, json, os, random, re, secrets
-import shutil, signal, socket, subprocess, sys, tarfile, tempfile, threading, time
+import shutil, signal, socket, stat, subprocess, sys, tarfile, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 
 SUBDIRS = ("requests", "claims", "attempts", "receipts", "artifacts", "bundles", "commitments",
@@ -21,6 +21,8 @@ ORDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 CIPHER = "openssl aes-256-cbc pbkdf2 iter 200000 md sha256"
 SCRUBBED_ENV = ("SEAL_MASTER_KEY", "REVIEW_TOKEN", "GEE_PASS", "GH_TOKEN", "GITHUB_TOKEN", "ENGINE_TOKEN", "DOORBELL_TOKEN",
                 "CODEX_AUTH_JSON", "QUEUE_TOKEN")
+ENGINE_VERSION = "gee 0.4"
+USAGE_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")
 ABANDONED = "abandoned (lease expired, worker presumed dead)"
 STUB_TAG = "[STUB - not an OpenAI answer]"
 STUB_MARKER = "GEE-STUB-SEALED-TEST-MARKER-5d1c"
@@ -73,10 +75,64 @@ def read_json(path):
         return json.load(f)
 
 
+def test_mode():
+    """Test hooks, tiny leases and the stub-as-real shortcuts exist only for the test suite and the public stub bench."""
+    return os.environ.get("GEE_TEST_MODE") == "1"
+
+
 def write_bytes(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "wb") as f:
         f.write(data)
+
+
+def read_nofollow(path, limit=None):
+    """Read a file the engine did not write itself, refusing symlinks and non-regular files."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular file: %s" % os.path.basename(path))
+        with os.fdopen(fd, "rb") as f:
+            fd = None
+            return f.read() if limit is None else f.read(limit)
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def safe_path(base, rel):
+    """Path below `base` whose every existing component is a real directory or file, never a symlink."""
+    parts = [p for p in rel.replace(os.sep, "/").split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise EngineFault("unsafe queue path: %r" % rel)
+    cur = base
+    for p in parts:
+        cur = os.path.join(cur, p)
+        if os.path.islink(cur):
+            raise EngineFault("refusing to write through a symlink in the queue: %s" % rel)
+    return cur
+
+
+def safe_write(base, rel, data, append=False):
+    path = safe_path(base, rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    safe_path(base, rel)   # re-check after creating directories
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | (os.O_APPEND if append else os.O_TRUNC)
+    fd = os.open(path, flags, 0o644)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+
+
+def git_env(extra=None):
+    """Git never needs the sealing key or any token in its environment (the queue credential lives in the
+    clone's own config, or is handed over explicitly through GIT_CONFIG_* for the retrieval clone)."""
+    env = {k: v for k, v in os.environ.items()
+           if k in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "GIT_TERMINAL_PROMPT", "GIT_AUTHOR_NAME",
+                    "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_CONFIG_GLOBAL",
+                    "GIT_CONFIG_NOSYSTEM")}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env.update(extra or {})
+    return env
 
 
 def write_json(path, obj):
@@ -111,58 +167,89 @@ def child_env(extra=None):
 
 
 def worker_user():
-    """Optional OS-level wall: when GEE_WORKER_USER names another unix account, every process that runs
-    model-written or model-driven code (codex exec, calibration) runs as that account, with an empty
-    environment. It then cannot read the engine's environment (/proc/<pid>/environ), tokens or queue clone."""
+    """OS-level wall: every process that runs model-driven code (codex exec) runs as this unix account, with an
+    empty environment, so it cannot read the engine's environment, tokens or queue clone. Required outside tests."""
     return os.environ.get("GEE_WORKER_USER") or None
 
 
-def open_to_worker(path):
-    """Make a work folder usable by the worker account (no-op without one)."""
-    if worker_user():
-        subprocess.run(["chmod", "-R", "a+rwX", path], check=False)
+def calib_user():
+    """Second account for running generated calibration tests: no network, no access to the Codex sign-in."""
+    return os.environ.get("GEE_CALIB_USER") or None
+
+
+def require_wall(user, what):
+    if not user and not test_mode():
+        raise JobFinal("blocked", "WORKER_WALL_MISSING", "refusing to run %s without a separate unix account" % what,
+                       halt=True)
+
+
+def _sudo(*cmd):
+    return subprocess.run(["sudo", "-n", *cmd], capture_output=True, env=git_env(), check=False)
+
+
+def hand_to(user, path):
+    """Give a work folder to `user` only (0700). -h/-P: never follow a symlink found inside."""
+    if user:
+        _sudo("chown", "-R", "-h", "-P", "%s:%s" % (user, user), path)
+        _sudo("chmod", "-R", "u+rwX,go-rwx", path)
+
+
+def take_back(path):
+    """Return a work folder to the engine account before the engine reads anything in it."""
+    if worker_user() or calib_user():
+        _sudo("chown", "-R", "-h", "-P", "%d:%d" % (os.getuid(), os.getgid()), path)
+
+
+def kill_user(user):
+    """Kill every process of a wall account (used when no other job of that account can be running)."""
+    if user:
+        _sudo("pkill", "-KILL", "-u", user)
 
 
 def remove_tree(path):
     shutil.rmtree(path, ignore_errors=True)
-    if worker_user() and os.path.exists(path):   # files owned by the worker account
-        subprocess.run(["sudo", "-n", "rm", "-rf", path], check=False)
+    if (worker_user() or calib_user()) and os.path.exists(path):   # files still owned by a wall account
+        _sudo("rm", "-rf", "--one-file-system", path)
 
 
-def as_worker(cmd, timeout, extra_env=None):
-    """Wrap cmd to run as the worker account with a minimal, explicit environment."""
-    w = worker_user()
-    if not w:
-        return cmd
-    env = {"PATH": os.environ.get("GEE_WORKER_PATH") or os.environ.get("PATH", ""), "HOME": "/home/" + w,
+def as_user(user, cmd, timeout, extra_env=None, net=True):
+    """Wrap cmd to run as `user` with a minimal, explicit environment (and optionally no network)."""
+    env = {"PATH": os.environ.get("GEE_WORKER_PATH") or os.environ.get("PATH", ""), "HOME": "/home/" + user,
            "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
-    if os.environ.get("GEE_WORKER_CODEX_HOME"):
+    if user == worker_user() and os.environ.get("GEE_WORKER_CODEX_HOME"):
         env["CODEX_HOME"] = os.environ["GEE_WORKER_CODEX_HOME"]
     env.update(extra_env or {})
-    return (["sudo", "-n", "-u", w, "-H", "env", "-i"] + ["%s=%s" % kv for kv in sorted(env.items())]
-            + ["timeout", "--signal=KILL", str(int(timeout))] + cmd)
+    inner = ["env", "-i"] + ["%s=%s" % kv for kv in sorted(env.items())] + ["timeout", "--signal=KILL", str(int(timeout))] + cmd
+    if net:
+        return ["sudo", "-n", "-u", user, "-H"] + inner
+    return ["sudo", "-n", "unshare", "--net", "--", "runuser", "-u", user, "--"] + inner
 
 
-def run_child(cmd, cwd, timeout, env=None, worker=False):
-    """Run a child in its own process group; kill the whole group on timeout."""
-    if worker and worker_user():
-        open_to_worker(cwd)
-        cmd, timeout_outer = as_worker(cmd, timeout), timeout + 20
+def run_child(cmd, cwd, timeout, env=None, user=None, net=True, extra_env=None):
+    """Run a child in its own process group; kill the whole group on timeout. With `user`, the child runs as
+    that account inside a folder only it can use, and the folder is handed back before this returns."""
+    if user:
+        hand_to(user, cwd)
+        cmd, timeout_outer = as_user(user, cmd, timeout, extra_env, net), timeout + 20
     else:
         timeout_outer = timeout
-    p = subprocess.Popen(cmd, cwd=cwd, env=env if env is not None else child_env(), stdin=subprocess.DEVNULL,
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     try:
-        out, err = p.communicate(timeout=timeout_outer)
-        if worker and worker_user() and p.returncode == 137:   # killed by the inner `timeout`
-            raise ExecError("TIMEOUT", "executor exceeded timeout of %ss" % timeout, outcome="timeout")
-    except subprocess.TimeoutExpired:
+        p = subprocess.Popen(cmd, cwd=cwd, env=env if env is not None else child_env(), stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        p.communicate()
-        raise ExecError("TIMEOUT", "executor exceeded timeout of %ss" % timeout, outcome="timeout")
+            out, err = p.communicate(timeout=timeout_outer)
+            if user and p.returncode == 137:   # killed by the inner `timeout`
+                raise ExecError("TIMEOUT", "executor exceeded timeout of %ss" % timeout, outcome="timeout")
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            p.communicate()
+            raise ExecError("TIMEOUT", "executor exceeded timeout of %ss" % timeout, outcome="timeout")
+    finally:
+        if user:
+            take_back(cwd)
     return p.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
 
 
@@ -172,7 +259,8 @@ class Ctx:
         if not os.path.isdir(queue):
             raise EngineFault("queue directory not found: %s" % queue)
         self.queue = os.path.realpath(queue)
-        r = subprocess.run(["git", "-C", self.queue, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+        r = subprocess.run(["git", "-C", self.queue, "rev-parse", "--show-toplevel"], capture_output=True, text=True,
+                           env=git_env())
         if r.returncode != 0:
             raise EngineFault("queue is not inside a git working tree")
         self.root = os.path.realpath(r.stdout.strip())
@@ -192,13 +280,20 @@ class Ctx:
             self.ident = ["-c", "user.name=genesis-engine", "-c", "user.email=genesis-engine@invalid"]
 
     def git(self, *args, check=True):
-        r = subprocess.run(["git", "-C", self.root, *args], capture_output=True, text=True)
+        r = subprocess.run(["git", "-C", self.root, *args], capture_output=True, text=True, env=git_env())
         if check and r.returncode != 0:
-            raise EngineFault("git %s failed: %s" % (args[0], r.stderr.strip()[-300:]))
+            raise EngineFault("git %s failed: %s" % (args[0], redact(r.stderr.strip()[-300:])))
         return r
 
     def p(self, *parts):
         return os.path.join(self.queue, *parts)
+
+    def write(self, rel, data, append=False):
+        """Every queue write goes through here: no symlink anywhere on the path, opened with O_NOFOLLOW."""
+        safe_write(self.queue, rel, data, append)
+
+    def write_json(self, rel, obj):
+        self.write(rel, (json.dumps(obj, indent=2, sort_keys=True) + "\n").encode())
 
     def fetch(self):
         self.git("fetch", "-q", self.remote, "+refs/heads/%s:refs/remotes/%s/%s" % (self.branch, self.remote, self.branch))
@@ -235,10 +330,17 @@ class Ctx:
                 if self.git("diff", "--cached", "--quiet", check=False).returncode == 0:
                     return value
                 self.git(*self.ident, "commit", "-q", "-m", message)
+                mine = self.git("rev-parse", "HEAD").stdout.strip()
                 r = self.git("push", "-q", self.remote, "HEAD:refs/heads/%s" % self.branch, check=False)
                 if r.returncode == 0:
                     return value
-                last = r.stderr.strip()[-300:]
+                last = redact(r.stderr.strip()[-300:])
+                try:   # ambiguous result: the remote may have accepted the push although the client saw a failure
+                    self.fetch()
+                    if self.git("rev-parse", "%s/%s" % (self.remote, self.branch)).stdout.strip() == mine:
+                        return value
+                except EngineFault:
+                    pass
                 time.sleep(random.uniform(0.05, 0.3) * attempt)
             try:
                 self.sync()
@@ -264,12 +366,34 @@ def validate(stem, obj):
         return "depends_on must be a list of ids"
     if obj.get("priority", "normal") not in ("normal", "high"):
         return "priority must be normal or high"
-    for k in ("timeout_s", "max_attempts", "lease_s"):
-        if k in obj and (isinstance(obj[k], bool) or not isinstance(obj[k], (int, float)) or obj[k] <= 0):
-            return "%s must be a positive number" % k
-    if not isinstance(obj.get("test_hooks", {}), dict):
-        return "test_hooks must be an object"
+    if stem in deps:
+        return "a request cannot depend on itself"
+    bounds = {"timeout_s": (1, 3600), "max_attempts": (1, 5), "lease_s": (60, 7200)}
+    for k, (lo, hi) in bounds.items():
+        if k in obj:
+            v = obj[k]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or v <= 0:
+                return "%s must be a positive number" % k
+            if not test_mode() and not lo <= v <= hi:
+                return "%s must be between %s and %s" % (k, lo, hi)
+    if "test_hooks" in obj:
+        if not test_mode():
+            return "test_hooks are only accepted by an engine running in test mode"
+        if not isinstance(obj["test_hooks"], dict):
+            return "test_hooks must be an object"
     return None
+
+
+def request_digest(obj):
+    return sha256_hex(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode())
+
+
+def lease_seconds(req):
+    """A lease always outlives the job's own timeout, so a live job is never presumed dead."""
+    if test_mode():
+        return float(req.get("lease_s", 900))
+    margin = (5 if test_mode() else 120) + (0 if test_mode() or req.get("type") not in EXCLUSIVE_TYPES else 600)
+    return max(float(req.get("lease_s", 900)), float(req.get("timeout_s", 600)) + margin)
 
 
 class State:
@@ -292,6 +416,7 @@ class State:
                 self.invalid.append((stem, why))
             else:
                 self.valid[stem] = obj
+        self.cyclic = self._cycles()
         for sub, store in (("claims", self.claims), ("attempts", self.attempts)):
             for name in self._ls(ctx, sub):
                 m = re.match(r"^(.+)\.a(\d+)\.json$", name)
@@ -300,6 +425,28 @@ class State:
                         store.setdefault(m.group(1), {})[int(m.group(2))] = read_json(ctx.p(sub, name))
                     except (ValueError, OSError):
                         store.setdefault(m.group(1), {})[int(m.group(2))] = {}
+
+    def _cycles(self):
+        """Ids that sit on (or depend on) a dependency cycle: they can never run."""
+        bad, done = set(), set()
+
+        def visit(rid, path):
+            if rid in path:
+                bad.update(path[path.index(rid):])
+                return True
+            if rid in done or rid not in self.valid:
+                return rid in bad
+            hit = False
+            for d in self.valid[rid].get("depends_on", []):
+                hit = visit(d, path + [rid]) or hit
+            done.add(rid)
+            if hit:
+                bad.add(rid)
+            return hit
+
+        for rid in sorted(self.valid):
+            visit(rid, [])
+        return bad
 
     @staticmethod
     def _ls(ctx, sub):
@@ -312,11 +459,15 @@ class State:
         req = self.valid[rid]
         if req["type"] not in ALLOWED_TYPES:
             return "unsupported", None
+        if rid in self.cyclic:
+            return "cycle", None
         for d in req.get("depends_on", []):
             if d not in self.receipts:
                 return "waiting-deps", d
             if self.receipts[d].get("status") != "done":
                 return "dep-failed", d
+            if self.receipts[d].get("executor") == "stub" and not test_mode():
+                return "dep-stub", d
         claims = self.claims.get(rid, {})
         top = max(claims, default=0)
         if top and top not in self.attempts.get(rid, {}):
@@ -365,14 +516,23 @@ def write_inbox(ctx):
             lines.append("- `%s` (%s): **%s** %s - %s" % (rid, r.get("type"), r.get("status"), d.get("code", ""),
                                                         (d.get("message") or "").replace("\n", " ")[:200]))
     body = "# Founder inbox\n\n" + ("\n".join(lines) if lines else "Nothing waiting") + "\n"
-    write_bytes(ctx.p("inbox", "founder-inbox.md"), body.encode())
+    ctx.write("inbox/founder-inbox.md", body.encode())
 
 
 def fenced(ctx, st, claim):
-    """True only while our claim is the highest attempt and no receipt exists."""
-    claims = st.claims.get(claim["id"], {})
-    mine = claims.get(claim["attempt"], {})
-    return (claim["id"] not in st.receipts and max(claims, default=0) == claim["attempt"]
+    """True only while our claim is the highest attempt, its lease is still running, no receipt or attempt
+    record exists for it, and the request file still says exactly what we claimed."""
+    rid, n = claim["id"], claim["attempt"]
+    claims = st.claims.get(rid, {})
+    mine = claims.get(n, {})
+    try:
+        live = parse_ts(mine.get("lease_expires_at")) > now()
+    except (TypeError, ValueError):
+        live = False
+    req = st.valid.get(rid)
+    return (rid not in st.receipts and max(claims, default=0) == n and live
+            and n not in st.attempts.get(rid, {}) and req is not None
+            and request_digest(req) == mine.get("request_sha256") == claim.get("request_sha256")
             and mine.get("worker_id") == ctx.worker_id and mine.get("run_id") == ctx.run_id)
 
 
@@ -384,8 +544,8 @@ def claim_wave(ctx, limit, uses_codex=False):
         claimed, house = [], []
 
         def final(rid, typ, status, attempt, history, code, msg):
-            write_json(ctx.p("receipts", rid + ".json"),
-                       base_receipt(ctx, rid, typ, status, attempt, history,
+            ctx.write_json("receipts/%s.json" % rid,
+                           base_receipt(ctx, rid, typ, status, attempt, history,
                                     {"code": code, "message": msg, "exit_code": None, "log_tail": None}))
             house.append({"id": rid, "type": typ, "status": status, "attempt": attempt, "executor": "none",
                           "run_s": None, "code": code})
@@ -403,6 +563,12 @@ def claim_wave(ctx, limit, uses_codex=False):
                 elif state == "dep-failed":
                     final(rid, req["type"], "blocked", 0, [], "DEPENDENCY_FAILED",
                           "dependency %s ended with status %s" % (d, st.receipts[d].get("status")))
+                elif state == "cycle":
+                    final(rid, req["type"], "blocked", 0, [], "DEPENDENCY_CYCLE",
+                          "depends_on forms a cycle; the request can never run")
+                elif state == "dep-stub":
+                    final(rid, req["type"], "blocked", 0, [], "DEPENDENCY_NOT_REAL",
+                          "dependency %s was answered by the stub, not by OpenAI" % d)
                 elif state == "exhausted":
                     final(rid, req["type"], "failed", d, st.history(rid), "MAX_ATTEMPTS_EXHAUSTED",
                           "all %d attempt(s) used without a result" % d)
@@ -410,10 +576,15 @@ def claim_wave(ctx, limit, uses_codex=False):
                 break
         elig = [(req, st.classify(rid, t)[1]) for rid, req in st.valid.items() if st.classify(rid, t)[0] == "eligible"]
         elig.sort(key=lambda e: (e[0].get("priority") != "high", parse_ts(e[0]["created_at"]), e[0]["id"]))
-        picks = []
+        picks, prs = [], set()
         for req, n in elig:
             if len(picks) >= limit:
                 break
+            if req["type"] == "codex_review_request":   # at most one review job per pull request at a time
+                key = (str(req.get("repo")), str(req.get("pr")))
+                if key in prs:
+                    continue
+                prs.add(key)
             if uses_codex and ctx.halt_codex and req["type"] in EXECUTOR_TYPES:
                 continue
             if req["type"] in EXCLUSIVE_TYPES:
@@ -425,8 +596,9 @@ def claim_wave(ctx, limit, uses_codex=False):
         for req, n in picks:
             t = now()
             claim = {"id": req["id"], "attempt": n, "worker_id": ctx.worker_id, "run_id": ctx.run_id,
-                     "claimed_at": ts(t), "lease_expires_at": ts(t + dt.timedelta(seconds=float(req.get("lease_s", 900))))}
-            write_json(ctx.p("claims", "%s.a%d.json" % (req["id"], n)), claim)
+                     "request_sha256": request_digest(req), "engine": ENGINE_VERSION,
+                     "claimed_at": ts(t), "lease_expires_at": ts(t + dt.timedelta(seconds=lease_seconds(req)))}
+            ctx.write_json("claims/%s.a%d.json" % (req["id"], n), claim)
             claimed.append((req, claim))
         write_inbox(ctx)
         out["claimed"], out["house"] = claimed, house
@@ -436,20 +608,41 @@ def claim_wave(ctx, limit, uses_codex=False):
 
 
 # ---------------------------------------------------------------- sealing primitives
-def build_tar(directory):
-    """Reproducible tar of the regular files below `directory` (sorted, mtime 0, uid/gid 0, mode 0644)."""
+REQUIRED_BUNDLE = ("calibration/bad.py", "calibration/good.py", "tests/test_sealed.py")
+
+
+def bundle_files(directory):
+    """Exactly the regular files below `directory` (relative names). Refuses symlinks and special files;
+    drops Python byte-code caches, which carry no test content."""
     names = []
-    for base, dirs, files in os.walk(directory):
-        dirs[:] = sorted(d for d in dirs if d != "__pycache__")
+    for base, dirs, files in os.walk(directory, followlinks=False):
+        for d in list(dirs):
+            full = os.path.join(base, d)
+            if os.path.islink(full):
+                raise ExecError("BUNDLE_HAS_LINK", "bundle contains a symbolic link")
+            if d == "__pycache__":
+                shutil.rmtree(full, ignore_errors=True)
+                dirs.remove(d)
+        dirs.sort()
         for f in files:
             full = os.path.join(base, f)
-            if os.path.isfile(full) and not os.path.islink(full):
-                names.append(os.path.relpath(full, directory).replace(os.sep, "/"))
+            st = os.lstat(full)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise ExecError("BUNDLE_HAS_LINK", "bundle contains a link or special file")
+            if f.endswith(".pyc"):
+                os.unlink(full)
+                continue
+            names.append(os.path.relpath(full, directory).replace(os.sep, "/"))
+    return sorted(names)
+
+
+def build_tar(directory, names=None):
+    """Reproducible tar of the given regular files (sorted, mtime 0, uid/gid 0, mode 0644). Never follows links."""
+    names = bundle_files(directory) if names is None else sorted(names)
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tar:
-        for name in sorted(names):
-            with open(os.path.join(directory, name), "rb") as f:
-                data = f.read()
+        for name in names:
+            data = read_nofollow(os.path.join(directory, name))
             info = tarfile.TarInfo(name)
             info.size, info.mtime, info.mode, info.uid, info.gid, info.uname, info.gname = len(data), 0, 0o644, 0, 0, "", ""
             tar.addfile(info, io.BytesIO(data))
@@ -461,10 +654,20 @@ def derive_passphrase(key, order, nonce):
 
 
 def openssl_crypt(data, passphrase, decrypt=False):
-    """Returns the output bytes, or None on failure. The passphrase only travels in the child's environment."""
-    cmd = ["openssl", "enc"] + (["-d"] if decrypt else []) + \
-          ["-aes-256-cbc", "-pbkdf2", "-iter", "200000", "-md", "sha256", "-salt", "-pass", "env:GEE_PASS"]
-    r = subprocess.run(cmd, input=data, capture_output=True, env={"PATH": os.environ.get("PATH", ""), "GEE_PASS": passphrase})
+    """Returns the output bytes, or None on failure. The passphrase travels through a private pipe (fd), never
+    through an environment variable or command line."""
+    rfd, wfd = os.pipe()
+    try:
+        os.write(wfd, passphrase.encode() + b"\n")
+        os.close(wfd)
+        wfd = None
+        cmd = ["openssl", "enc"] + (["-d"] if decrypt else []) + \
+              ["-aes-256-cbc", "-pbkdf2", "-iter", "200000", "-md", "sha256", "-salt", "-pass", "fd:%d" % rfd]
+        r = subprocess.run(cmd, input=data, capture_output=True, env={"PATH": os.environ.get("PATH", "")}, pass_fds=(rfd,))
+    finally:
+        os.close(rfd)
+        if wfd is not None:
+            os.close(wfd)
     return r.stdout if r.returncode == 0 else None
 
 
@@ -479,42 +682,75 @@ def verify_bundle(queue, order):
     return {"order": order, "ok": actual == c.get("E"), "E": c.get("E"), "actual": actual}
 
 
+CAL_RUNNER = r"""
+import json, sys, unittest
+sys.path.insert(0, ".")
+suite = unittest.defaultTestLoader.discover(".", pattern="test_*.py")
+res = unittest.TestResult()
+suite.run(res)
+imp = sum(1 for t, _ in res.errors if type(t).__name__ == "_FailedTest") + len(getattr(unittest.defaultTestLoader, "errors", []))
+print("GEE-CAL " + json.dumps({"run": res.testsRun, "failures": len(res.failures), "errors": len(res.errors),
+                                "skipped": len(res.skipped), "import_errors": imp}))
+"""
+
+
+def _cal_counts(out):
+    lines = [l for l in out.splitlines() if l.startswith("GEE-CAL ")]
+    try:
+        raw = json.loads(lines[-1][8:]) if lines else {}
+    except ValueError:
+        raw = {}
+    return {k: min(max(int(raw.get(k, -1)) if isinstance(raw.get(k), int) else -1, -1), 100000)
+            for k in ("run", "failures", "errors", "skipped", "import_errors")}
+
+
 def calibrate(bundle):
-    """Deterministic: good.py must pass the sealed tests, bad.py must fail them."""
-    rcs, count = {}, 0
+    """Deterministic gate (well-formedness only): every sealed test must load and pass on good.py; on bad.py the
+    same number of tests must load and at least one must fail by assertion. Runs as the calibration account,
+    with no network, in a folder only that account can use."""
+    user = calib_user()
+    require_wall(user, "calibration")
+    res = {}
+    tests = {n: read_nofollow(os.path.join(bundle, n)) for n in bundle_files(bundle) if n.startswith("tests/")}
     for name in ("good", "bad"):
         scratch = tempfile.mkdtemp(prefix="gee-cal-")
         try:
-            shutil.copytree(os.path.join(bundle, "tests"), scratch, dirs_exist_ok=True)
-            shutil.copy(os.path.join(bundle, "calibration", name + ".py"), os.path.join(scratch, "candidate.py"))
+            for rel, data in tests.items():
+                write_bytes(os.path.join(scratch, rel[len("tests/"):]), data)
+            write_bytes(os.path.join(scratch, "candidate.py"), read_nofollow(os.path.join(bundle, "calibration", name + ".py")))
+            write_bytes(os.path.join(scratch, "gee_cal_runner.py"), CAL_RUNNER.encode())
             env = {"PATH": os.environ.get("PATH", ""), "HOME": scratch, "PYTHONDONTWRITEBYTECODE": "1"}
             try:
-                rc, _, err = run_child([sys.executable, "-m", "unittest", "discover", "-s", ".", "-p", "test_*.py"],
-                                       scratch, 120, env, worker=True)
+                rc, out, _ = run_child([sys.executable, "gee_cal_runner.py"], scratch, 120, env, user=user, net=False)
+                res[name] = _cal_counts(out)
             except ExecError:
-                rc, err = 124, ""
-            rcs[name] = rc
-            if name == "good":
-                m = re.search(r"Ran (\d+) test", err)
-                count = int(m.group(1)) if m else 0
+                res[name] = {"timeout": True}
         finally:
+            kill_user(user)
             remove_tree(scratch)
-    if rcs["good"] != 0 or rcs["bad"] == 0 or count == 0:
-        raise JobFinal("failed", "CALIBRATION_FAILED", "good.py exit %s (must be 0), bad.py exit %s (must be non-zero), "
-                       "%d test(s); nothing sealed" % (rcs["good"], rcs["bad"], count))
-    return {"good": "pass", "bad": "fail", "tests_count": count}
+    g, b = res["good"], res["bad"]
+    good_ok = not g.get("timeout") and g.get("run", 0) > 0 and g.get("import_errors") == 0 and \
+        g.get("failures") == 0 and g.get("errors") == 0 and g.get("skipped") == 0
+    bad_ok = not b.get("timeout") and b.get("run") == g.get("run") and b.get("import_errors") == 0 and b.get("failures", 0) >= 1
+    if not (good_ok and bad_ok):
+        raise JobFinal("failed", "CALIBRATION_FAILED",
+                       "good.py: %s (must load all tests and pass them all); bad.py: %s (same tests must load and at least "
+                       "one must fail by assertion); nothing sealed" % (json.dumps(g, sort_keys=True), json.dumps(b, sort_keys=True)))
+    return {"good": "pass", "bad": "fail", "tests_count": g["run"], "bad_failures": b["failures"], "bad_errors": b["errors"],
+            "gate": "well-formedness only; the specification's reference run is what binds"}
 
 
 def retrieval_check(ctx, order, commitment, key):
     """Fresh clone of the remote; ciphertext must hash to E and decrypt to P."""
     tmp = tempfile.mkdtemp(prefix="gee-retr-")
     try:
-        env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+        env = git_env()
         hdrs = [l.split(" ", 1) for l in ctx.git("config", "--get-regexp", r"^http\..*extraheader$", check=False).stdout.splitlines() if " " in l]
         env["GIT_CONFIG_COUNT"] = str(len(hdrs))   # hand checkout credentials to the clone via env, not argv
         for i, (k, v) in enumerate(hdrs):
             env["GIT_CONFIG_KEY_%d" % i], env["GIT_CONFIG_VALUE_%d" % i] = k, v
         url = ctx.git("remote", "get-url", ctx.remote).stdout.strip()
+        url = re.sub(r"//[^/@]*@", "//", url)   # never put credentials on a command line
         r = subprocess.run(["git", "clone", "-q", "--depth", "1", "--single-branch", "--branch", ctx.branch, url,
                             os.path.join(tmp, "c")], cwd=ctx.root, capture_output=True, text=True, env=env)
         if r.returncode != 0:
@@ -561,7 +797,7 @@ class StubExecutor:
             answer = "%s no real review was performed of %d document(s)." % (STUB_TAG, len(job.get("documents") or []))
         else:
             answer = "%s no reasoning was performed. prompt sha256=%s" % (STUB_TAG, sha256_hex(str(job.get("prompt")).encode()))
-        return {"answer": answer, "usage": None, "model": "stub"}
+        return {"answer": answer, "usage": None, "model": "stub", "executor_version": "stub"}
 
 
 def codex_prompt(job):
@@ -575,8 +811,10 @@ def codex_prompt(job):
                                              "directory:\n%s\n" % files) if files else "There are no input files.",
                                             job.get("prompt")))
     if t == "document_review_request":
-        docs = "\n".join("- inputs/%s" % d.get("path") for d in job.get("documents") or [])
-        return ("You are an independent reviewer. Read these documents (already hash-verified):\n%s\n\nRequest:\n%s\n\n"
+        ds = job.get("documents") or []
+        docs = "\n".join("- inputs/%s" % d.get("path") for d in ds)
+        verified = "sha256-checked against the request" if ds and all(d.get("sha256") for d in ds) else "NOT hash-checked"
+        return ("You are an independent reviewer. Read these documents (" + verified + "):\n%s\n\nRequest:\n%s\n\n"
                 "Give your full review in Markdown as your final message. Cite file and section for each finding. "
                 "Do not modify any file." % (docs, job.get("ask")))
     if t == "seal_request":
@@ -619,11 +857,40 @@ def parse_codex_jsonl(text):
     return usage or None, last, errors
 
 
+def clean_usage(usage):
+    if not isinstance(usage, dict):
+        return None
+    out = {k: int(usage[k]) for k in USAGE_KEYS
+           if isinstance(usage.get(k), (int, float)) and not isinstance(usage.get(k), bool) and 0 <= usage[k] < 10 ** 9}
+    return out or None
+
+
+def reported_model(text):
+    for line in text.splitlines():
+        m = re.search(r'"model"\s*:\s*"([A-Za-z0-9._:-]{1,60})"', line)
+        if m:
+            return m.group(1)
+    return None
+
+
 class CodexExecutor:
-    """Runs the OpenAI Codex CLI non-interactively inside the job's isolated workdir."""
+    """Runs the OpenAI Codex CLI non-interactively, as the worker account, inside the job's own folder."""
     name = "codex"
+    _version = None
+
+    @classmethod
+    def version(cls):
+        if cls._version is None:
+            try:
+                r = subprocess.run(["codex", "--version"], capture_output=True, text=True, timeout=30, env=child_env())
+                m = re.search(r"\d+\.\d+\.\d+[\w.-]*", r.stdout + r.stderr)
+                cls._version = m.group(0) if m else "unknown"
+            except (OSError, subprocess.SubprocessError):
+                cls._version = "unknown"
+        return cls._version
 
     def run(self, job, workdir, timeout):
+        require_wall(worker_user(), "Codex")
         model = os.environ.get("GEE_CODEX_MODEL") or None
         last_path = os.path.join(workdir, ".last_message.txt")
         cmd = ["codex", "exec", "--json", "--skip-git-repo-check", "--ephemeral", "--sandbox", "workspace-write",
@@ -634,11 +901,15 @@ class CodexExecutor:
         if model:
             cmd += ["-m", model]
         try:
-            rc, out, err = run_child(cmd + [codex_prompt(job)], workdir, timeout, worker=True)
+            rc, out, err = run_child(cmd + [codex_prompt(job)], workdir, timeout, user=worker_user())
         except FileNotFoundError:
             raise JobFinal("blocked", "CODEX_NOT_INSTALLED", "the codex binary is not on PATH", halt=True)
-        write_bytes(os.path.join(workdir, ".codex_log.jsonl"), out.encode())   # stays in the temp workdir
+        finally:
+            if job["type"] in EXCLUSIVE_TYPES:   # nothing else runs beside a seal: stop every worker process
+                kill_user(worker_user())
         usage, last, errors = parse_codex_jsonl(out)
+        info = {"usage": clean_usage(usage), "model": model or reported_model(out) or "default (not reported by codex)",
+                "executor_version": "codex-cli " + self.version()}
         if rc != 0:
             text = err + "\n" + "\n".join(errors)
             tail = "[withheld for seal_request]" if job["type"] == "seal_request" else log_tail(text)
@@ -647,19 +918,22 @@ class CodexExecutor:
             if re.search(r"401|not logged in|login|auth", text, re.I):
                 raise JobFinal("blocked", "OPENAI_AUTH_MISSING", "codex is not logged in or its login was rejected", rc, tail, halt=True)
             raise ExecError("CODEX_EXIT_%d" % rc, "codex exec exited with code %d" % rc, rc, tail)
-        if os.path.isfile(last_path):
-            with open(last_path, encoding="utf-8", errors="replace") as f:
-                last = f.read().strip() or last
+        try:
+            text = read_nofollow(last_path, 2 * 1024 * 1024).decode("utf-8", "replace").strip()
+            last = text or last
+        except OSError:
+            pass
         if last is None:
             raise ExecError("CODEX_NO_ANSWER", "codex exec exited 0 but produced no final message", rc)
-        return {"answer": last, "usage": usage, "model": model}
+        return dict(info, answer=last)
 
 
 def resolve_executor(spec):
     if not isinstance(spec, str):
         return spec
     if spec == "auto":
-        home = os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex")
+        home = os.environ.get("GEE_WORKER_CODEX_HOME") or os.environ.get("CODEX_HOME") or \
+            os.path.join(os.path.expanduser("~"), ".codex")
         spec = "codex" if shutil.which("codex") and os.path.isfile(os.path.join(home, "auth.json")) else "stub"
     return CodexExecutor() if spec == "codex" else StubExecutor()
 
@@ -671,6 +945,7 @@ def blocked(code, message):
 
 def copy_inputs(ctx, workdir, items):
     """Deterministic input check: inside QUEUE, present, sha256 as stated. Copies to <workdir>/inputs/."""
+    seen = []
     with ctx.lock:
         for item in items:
             rel = item.get("path") if isinstance(item, dict) else item
@@ -687,11 +962,15 @@ def copy_inputs(ctx, workdir, items):
             if want and sha256_hex(data) != str(want).lower():
                 raise blocked("INPUT_HASH_MISMATCH", "sha256 of %s is %s, request says %s" % (rel, sha256_hex(data), want))
             write_bytes(os.path.join(workdir, "inputs", os.path.relpath(src, ctx.queue)), data)
+            seen.append({"path": os.path.relpath(src, ctx.queue), "sha256": sha256_hex(data), "bytes": len(data),
+                         "sha256_checked_against_request": bool(want)})
+    return seen
 
 
 def h_ping(ctx, job, claim, wd, ex):
     r = ex.run(job, wd, job.get("timeout_s", 600))
-    return {"result": {"echo": job.get("nonce"), "answer": r["answer"]}, "usage": r.get("usage"), "model": r.get("model")}
+    return {"result": {"echo": job.get("nonce"), "answer": r["answer"]}, "usage": r.get("usage"), "model": r.get("model"),
+            "executor_version": r.get("executor_version")}
 
 
 NO_ACCESS = re.compile(r"(could ?n.?t|can ?not|unable to) (access|read|open|find)|sandbox (failed|setup)|"
@@ -699,7 +978,7 @@ NO_ACCESS = re.compile(r"(could ?n.?t|can ?not|unable to) (access|read|open|find
 
 
 def answer_job(ctx, job, wd, ex, inputs, name):
-    copy_inputs(ctx, wd, inputs)
+    seen = copy_inputs(ctx, wd, inputs)
     r = ex.run(job, wd, job.get("timeout_s", 600))
     answer = r["answer"] if isinstance(r["answer"], str) else json.dumps(r["answer"], indent=2)
     if inputs and NO_ACCESS.search(answer[:600]):
@@ -714,7 +993,7 @@ def answer_job(ctx, job, wd, ex, inputs, name):
             pass
     return {"result": {"answer": answer[:4000], "truncated": len(answer) > 4000, "full_answer": "artifacts/%s/%s" % (job["id"], name)},
             "files": {"artifacts/%s/%s" % (job["id"], name): (answer + "\n").encode()},
-            "usage": r.get("usage"), "model": r.get("model")}
+            "usage": r.get("usage"), "model": r.get("model"), "executor_version": r.get("executor_version"), "inputs": seen}
 
 
 def h_analysis(ctx, job, claim, wd, ex):
@@ -732,6 +1011,8 @@ def h_review(ctx, job, claim, wd, ex):
 
 def h_synthetic(ctx, job, claim, wd, ex):
     work = float(job.get("work_s", 0))
+    if test_mode():
+        work = float(((job.get("test_hooks") or {}).get("work_s_on_attempt") or {}).get(str(claim["attempt"]), work))
     run_child([sys.executable, "-c", "import sys,time; time.sleep(float(sys.argv[1]))", str(work)], wd, job.get("timeout_s", 600))
     return {"result": {"sha256": sha256_hex(json.dumps(job.get("payload"), sort_keys=True).encode()), "slept": work}}
 
@@ -742,8 +1023,11 @@ REVIEW_PHRASE = "@codex review"
 
 
 def github_api(method, path, body=None):
-    """Tiny GitHub REST client for the review token. The token never leaves this process."""
+    """Tiny GitHub REST client for the review token. The token never leaves this process. Only GET and the one
+    comment POST are ever called; the reviews and merge endpoints are never used."""
     import urllib.request, urllib.error
+    if method not in ("GET", "POST") or (method == "POST" and not re.match(r"^/repos/[^/]+/[^/]+/issues/\d+/comments$", path)):
+        raise EngineFault("github_api: call outside the allow-list refused")
     tok = os.environ.get("REVIEW_TOKEN")
     if not tok:
         raise blocked("REVIEW_TOKEN_MISSING", "no review token is configured for this engine")
@@ -755,11 +1039,39 @@ def github_api(method, path, body=None):
         with urllib.request.urlopen(req, timeout=30) as r:
             return json.loads(r.read().decode() or "null")
     except urllib.error.HTTPError as e:
+        try:
+            why = str(json.loads(e.read(4096).decode("utf-8", "replace")).get("message", ""))[:200]
+        except (ValueError, AttributeError, OSError):
+            why = ""
+        accepted = (e.headers.get("X-Accepted-GitHub-Permissions") or "")[:200] if e.headers else ""
+        detail = "GitHub answered %d for %s %s%s%s" % (e.code, method, path.split("?")[0],
+                                                       (": " + redact(why)) if why else "",
+                                                       (" (needs: %s)" % accepted) if accepted else "")
         if e.code in (401, 403, 404):
-            raise blocked("REVIEW_TOKEN_NO_ACCESS", "GitHub answered %d for %s %s" % (e.code, method, path.split("?")[0]))
-        raise ExecError("GITHUB_HTTP_%d" % e.code, "GitHub answered %d" % e.code)
+            raise blocked("REVIEW_TOKEN_NO_ACCESS", detail)
+        raise ExecError("GITHUB_HTTP_%d" % e.code, detail)
     except OSError as e:
         raise ExecError("GITHUB_UNREACHABLE", type(e).__name__)
+
+
+def trusted_review_logins():
+    """Only "@codex review" comments by these accounts count as an existing request (Codex ignores the agent
+    account's own requests, so those must never suppress a real one). Default: the review token's own account."""
+    env = [l.strip().lower() for l in os.environ.get("GEE_REVIEW_TRUSTED_LOGINS", "").split(",") if l.strip()]
+    if env:
+        return env
+    me = github_api("GET", "/user")
+    return [str((me or {}).get("login", "")).lower()] if (me or {}).get("login") else []
+
+
+def _pr_state(repo, pr, want):
+    p = github_api("GET", "/repos/%s/pulls/%d" % (repo, pr))
+    head = (p.get("head") or {}).get("sha")
+    if p.get("state") != "open" or p.get("merged"):
+        raise blocked("PR_NOT_OPEN", "pull request %s#%d is %s" % (repo, pr, "merged" if p.get("merged") else p.get("state")))
+    if head != want:
+        raise blocked("HEAD_MOVED", "head is %s, request expects %s" % (head, want))
+    return head
 
 
 def h_codex_review(ctx, job, claim, wd, ex):
@@ -770,22 +1082,23 @@ def h_codex_review(ctx, job, claim, wd, ex):
         raise blocked("INVALID_FIELDS", "codex_review_request needs repo (owner/name), pr (number), expected_head_sha (40 hex)")
     if repo not in allowed:
         raise blocked("REPO_NOT_ALLOWED", "%s is not on this engine's review allow-list" % repo)
-    p = github_api("GET", "/repos/%s/pulls/%d" % (repo, pr))
-    head = (p.get("head") or {}).get("sha")
-    if p.get("state") != "open" or p.get("merged"):
-        raise blocked("PR_NOT_OPEN", "pull request %s#%d is %s" % (repo, pr, "merged" if p.get("merged") else p.get("state")))
-    if head != want:
-        raise blocked("HEAD_MOVED", "head is %s, request expects %s" % (head, want))
+    head = _pr_state(repo, pr, want)
     commit = github_api("GET", "/repos/%s/commits/%s" % (repo, head))
     head_time = parse_ts(((commit.get("commit") or {}).get("committer") or {}).get("date"))
-    for page in range(1, 11):
+    trusted = trusted_review_logins()
+    for page in range(1, 31):
         cs = github_api("GET", "/repos/%s/issues/%d/comments?per_page=100&page=%d" % (repo, pr, page))
         for c in cs:
-            if c.get("body", "").strip().lower().startswith(REVIEW_PHRASE) and parse_ts(c["created_at"]) >= head_time:
+            if c.get("body", "").strip().lower() == REVIEW_PHRASE and parse_ts(c["created_at"]) >= head_time \
+                    and str((c.get("user") or {}).get("login", "")).lower() in trusted:
                 return {"result": {"repo": repo, "pr": pr, "head_sha": head, "posted": False,
                                    "already_requested_by_comment": c.get("id"), "url": c.get("html_url")}}
         if len(cs) < 100:
             break
+    # Last checks immediately before the one write: head unchanged, our lease still has a safe margin.
+    _pr_state(repo, pr, want)
+    if parse_ts(claim["lease_expires_at"]) - now() < dt.timedelta(seconds=60):
+        raise ExecError("LEASE_TOO_SHORT", "lease nearly expired before posting; not posted")
     c = github_api("POST", "/repos/%s/issues/%d/comments" % (repo, pr), {"body": REVIEW_PHRASE})
     return {"result": {"repo": repo, "pr": pr, "head_sha": head, "posted": True, "comment_id": c.get("id"),
                        "url": c.get("html_url")}}
@@ -802,65 +1115,87 @@ def h_seal(ctx, job, claim, wd, ex):
     order, spec = order_of(job), job.get("spec")
     if not isinstance(spec, dict) or not spec.get("sha256"):
         raise blocked("INVALID_FIELDS", "seal_request needs spec {path, sha256}")
-    copy_inputs(ctx, wd, [spec])
+    seen = copy_inputs(ctx, wd, [spec])
     key = os.environ.get("SEAL_MASTER_KEY")
     if not key:
         raise blocked("SEAL_KEY_MISSING", "SEAL_MASTER_KEY is not set for this worker")
+    digest = request_digest(job)
     cpath, bpath = ctx.p("commitments", order + ".json"), ctx.p("bundles", order + "-bundle.enc")
     with ctx.lock:
         commitment = read_json(cpath) if os.path.exists(cpath) else None
-    if commitment and commitment.get("request_id") != job["id"]:
-        raise blocked("ALREADY_SEALED", "order %s already has a commitment; it is never re-sealed" % order)
-    r = {"usage": None, "model": None}
+    if commitment and (commitment.get("request_id") != job["id"] or commitment.get("request_sha256") != digest):
+        raise blocked("ALREADY_SEALED", "order %s already has a commitment from another request (or another version "
+                                        "of this request); it is never re-sealed" % order)
+    r = {"usage": None, "model": None, "executor_version": None}
     if commitment is None:   # otherwise: an earlier attempt of this same request sealed, then died; only re-check
         r = ex.run(job, wd, job.get("timeout_s", 600))
         bundle = os.path.join(wd, "bundle")
-        for rel in ("tests/test_sealed.py", "calibration/good.py", "calibration/bad.py"):
-            if not os.path.isfile(os.path.join(bundle, rel)):
-                raise ExecError("BUNDLE_INCOMPLETE", "executor did not produce bundle/%s" % rel)
+        if not os.path.isdir(bundle) or os.path.islink(bundle):
+            raise ExecError("BUNDLE_INCOMPLETE", "executor did not produce a bundle folder")
+        names = bundle_files(bundle)
+        missing = [n for n in REQUIRED_BUNDLE if n not in names]
+        extra = [n for n in names if n not in REQUIRED_BUNDLE]
+        if missing or extra:
+            raise ExecError("BUNDLE_INCOMPLETE" if missing else "BUNDLE_EXTRA_FILES",
+                            "bundle must hold exactly %s (missing %d, extra %d)" % (", ".join(REQUIRED_BUNDLE), len(missing), len(extra)))
         calibration = calibrate(bundle)
-        plain = build_tar(bundle)
+        plain = build_tar(bundle, names)
         nonce = secrets.token_hex(8)
         blob = openssl_crypt(plain, derive_passphrase(key, order, nonce))
         if blob is None:
             raise ExecError("ENCRYPT_FAILED", "openssl enc failed")
         commitment = {"order": order, "P": sha256_hex(plain), "E": sha256_hex(blob), "nonce": nonce, "cipher": CIPHER,
                       "bytes": len(blob), "sealed_at": ts(now()), "sealed_by": ctx.worker_id, "request_id": job["id"],
+                      "request_sha256": digest, "spec_sha256": str(spec.get("sha256")).lower(), "engine": ENGINE_VERSION,
+                      "executor_version": r.get("executor_version"), "model": r.get("model"),
                       "custody": os.environ.get("GEE_CUSTODY", "unspecified"), "calibration": calibration}
 
         def fn():
             if not fenced(ctx, State(ctx), claim):
                 return "superseded"
-            if os.path.exists(cpath) or os.path.exists(bpath):
+            if os.path.lexists(cpath) or os.path.lexists(bpath):
                 return "exists"
-            write_bytes(bpath, blob)
-            write_json(cpath, commitment)
+            ctx.write("bundles/%s-bundle.enc" % order, blob)
+            ctx.write_json("commitments/%s.json" % order, commitment)
             return "ok"
 
         res = ctx.mutate(fn, "gee: seal %s (%s)" % (order, job["id"]))
         if res == "superseded":
             raise Superseded()
         if res == "exists":
-            raise blocked("ALREADY_SEALED", "order %s was sealed by another worker meanwhile" % order)
+            with ctx.lock:
+                again = read_json(cpath) if os.path.exists(cpath) else {}
+            if again.get("E") != commitment["E"]:   # not our own push arriving late
+                raise blocked("ALREADY_SEALED", "order %s was sealed by another worker meanwhile" % order)
     check = retrieval_check(ctx, order, commitment, key)
-    out = {"result": {"order": order, "P": commitment["P"], "E": commitment["E"], "calibration": commitment.get("calibration"),
-                      "retrieval_check": check},
+    out = {"result": {"order": order, "P": commitment["P"], "E": commitment["E"], "nonce": commitment["nonce"],
+                      "calibration": commitment.get("calibration"), "retrieval_check": check},
            "artifacts": [{"path": "bundles/%s-bundle.enc" % order, "sha256": commitment["E"], "bytes": commitment["bytes"]}],
-           "usage": r.get("usage"), "model": r.get("model")}
+           "usage": r.get("usage"), "model": r.get("model") or commitment.get("model"),
+           "executor_version": r.get("executor_version") or commitment.get("executor_version"), "inputs": seen}
     if not (check["e_check"] and check["p_check"]):
         raise JobFinal("failed", "RETRIEVAL_CHECK_FAILED", "bundle fetched from a fresh clone did not verify", out=out)
     return out
 
 
-def h_release(ctx, job, claim, wd, ex):
+def freeze_authors():
+    return [l.strip().lower() for l in os.environ.get("GEE_FREEZE_AUTHORS", "").split(",") if l.strip()]
+
+
+def release_gate(ctx, job):
+    """Everything a release must satisfy, read fresh each time it is called (also inside the publish step).
+    Returns (order, commitment, frozen head) or raises blocked(...)."""
     order = order_of(job)
+    fc = job.get("frozen_candidate") or {}
+    want = str(fc.get("head_sha") or "").lower()
+    if not SHA_RE.match(want):
+        raise blocked("INVALID_FIELDS", "release_request needs frozen_candidate.head_sha (40 hex)")
     with ctx.lock:
         try:
             freeze = read_json(ctx.p("freezes", order + ".json"))
         except (OSError, ValueError):
             raise blocked("NO_FREEZE_RECORD", "freezes/%s.json does not exist or is unreadable" % order)
-        want = (job.get("frozen_candidate") or {}).get("head_sha")
-        if not want or freeze.get("head_sha") != want:
+        if str(freeze.get("head_sha", "")).lower() != want:
             raise blocked("FREEZE_SHA_MISMATCH", "freeze record head_sha differs from the request's frozen_candidate")
         try:
             c = read_json(ctx.p("commitments", order + ".json"))
@@ -869,8 +1204,36 @@ def h_release(ctx, job, claim, wd, ex):
         if not c.get("P") or c.get("P") != job.get("commitment_sha256"):
             raise blocked("COMMITMENT_MISMATCH", "no commitment for this order, or its P differs from commitment_sha256")
         try:
-            with open(ctx.p("bundles", order + "-bundle.enc"), "rb") as f:
-                blob = f.read()
+            seal = read_json(ctx.p("receipts", "%s.json" % c.get("request_id")))
+        except (OSError, ValueError, TypeError):
+            seal = {}
+    rc = (seal.get("result") or {}).get("retrieval_check") or {}
+    if seal.get("status") != "done" or not (rc.get("e_check") and rc.get("p_check")) or seal.get("executor") == "stub" and not test_mode():
+        raise blocked("SEAL_NOT_VERIFIED", "the seal of %s has no successful, retrieval-checked receipt" % order)
+    if test_mode() and not fc.get("repo"):
+        return order, c, want, "skipped (test mode)"
+    repo, pr, cid = fc.get("repo"), fc.get("pr"), fc.get("freeze_comment_id")
+    allowed = [r.strip() for r in os.environ.get("GEE_REVIEW_REPOS", "").split(",") if r.strip()]
+    if repo not in allowed or not isinstance(pr, int) or isinstance(pr, bool) or not isinstance(cid, int) or isinstance(cid, bool):
+        raise blocked("INVALID_FIELDS", "frozen_candidate needs repo (allow-listed), pr and freeze_comment_id (numbers)")
+    authors = freeze_authors()
+    if not authors:
+        raise blocked("NO_FREEZE_AUTHORS", "GEE_FREEZE_AUTHORS is not configured; releases are refused")
+    _pr_state(repo, pr, want)
+    com = github_api("GET", "/repos/%s/issues/comments/%d" % (repo, cid))
+    login = str((com.get("user") or {}).get("login", "")).lower()
+    body = com.get("body") or ""
+    if login not in authors or not str(com.get("issue_url", "")).endswith("/issues/%d" % pr) \
+            or want not in body or "frozen" not in body.lower():
+        raise blocked("FREEZE_COMMENT_INVALID", "comment %s is not a freeze of %s on %s#%d by an allowed account" % (cid, want, repo, pr))
+    return order, c, want, "PR %s#%d head %s, freeze comment %d by %s" % (repo, pr, want[:12], cid, login)
+
+
+def h_release(ctx, job, claim, wd, ex):
+    order, c, want, gh = release_gate(ctx, job)
+    with ctx.lock:
+        try:
+            blob = read_nofollow(ctx.p("bundles", order + "-bundle.enc"))
         except OSError:
             blob = b""
     if sha256_hex(blob) != c.get("E"):
@@ -888,7 +1251,8 @@ def h_release(ctx, job, claim, wd, ex):
             if m.isfile() and not m.name.startswith("/") and ".." not in parts and "" not in parts:
                 files["released/%s/%s" % (order, m.name)] = tar.extractfile(m).read()
     return {"result": {"order": order, "P": c["P"], "E": c["E"], "frozen_head_sha": want, "p_check": True,
-                       "released_to": "released/%s/" % order, "files_count": len(files)}, "files": files}
+                       "freeze_check": gh, "released_to": "released/%s/" % order, "files_count": len(files)},
+            "files": files, "regate": True}
 
 
 HANDLERS = {"codex_review_request": h_codex_review, "ping": h_ping, "analysis_task": h_analysis, "document_review_request": h_review,
@@ -902,7 +1266,7 @@ def process(ctx, ex, job, claim):
     started, out, status, diag, final = now(), {}, "done", None, True
     wd = tempfile.mkdtemp(prefix="gee-job-")
     try:
-        if n in (job.get("test_hooks") or {}).get("fail_on_attempts", []):
+        if test_mode() and n in (job.get("test_hooks") or {}).get("fail_on_attempts", []):
             raise ExecError("TEST_HOOK_FAIL", "test hook: forced failure on attempt %d" % n)
         out = HANDLERS[typ](ctx, job, claim, wd, ex)
     except Superseded:
@@ -928,26 +1292,33 @@ def process(ctx, ex, job, claim):
         st = State(ctx)
         if not fenced(ctx, st, claim):
             return False
+        files, st_status, st_diag, result = out.get("files") or {}, status, diag, out.get("result")
+        if out.get("regate"):   # a release is re-checked inside the same transaction that publishes it
+            try:
+                release_gate(ctx, job)
+            except JobFinal as e:
+                files, st_status, st_diag, result = {}, e.status, e.diag, None
         arts = list(out.get("artifacts") or [])
-        for rel, data in sorted((out.get("files") or {}).items()):
-            write_bytes(ctx.p(rel), data)
+        for rel, data in sorted(files.items()):
+            ctx.write(rel, data)
             arts.append({"path": rel, "sha256": sha256_hex(data), "bytes": len(data)})
         if final:
-            rec = base_receipt(ctx, rid, typ, status, n, st.history(rid, skip=n) + [
-                {"attempt": n, "worker_id": ctx.worker_id, "outcome": status, "diagnostic": diag}], diag)
+            rec = base_receipt(ctx, rid, typ, st_status, n, st.history(rid, skip=n) + [
+                {"attempt": n, "worker_id": ctx.worker_id, "outcome": st_status, "diagnostic": st_diag}], st_diag)
             rec.update({"executor": ex_name, "model": out.get("model"), "claimed_at": claim["claimed_at"],
+                        "executor_version": out.get("executor_version"), "engine": ENGINE_VERSION,
+                        "request_sha256": claim.get("request_sha256"),
+                        "inputs": out.get("inputs"),
                         "started_at": ts(started), "finished_at": ts(finished), "run_s": run_s,
                         "queue_wait_s": round((parse_ts(claim["claimed_at"]) - parse_ts(job["created_at"])).total_seconds(), 3),
-                        "usage": out.get("usage"), "result": out.get("result"), "artifacts": arts})
-            write_json(ctx.p("receipts", rid + ".json"), rec)
+                        "usage": out.get("usage"), "result": result, "artifacts": arts})
+            ctx.write_json("receipts/%s.json" % rid, rec)
         else:
-            write_json(ctx.p("attempts", "%s.a%d.json" % (rid, n)),
+            ctx.write_json("attempts/%s.a%d.json" % (rid, n),
                        {"id": rid, "attempt": n, "worker_id": ctx.worker_id, "outcome": status, "diagnostic": diag})
         line = {"time": ts(finished), "id": rid, "type": typ, "attempt": n, "executor": ex_name, "status": status,
                 "run_s": run_s, "tokens": out.get("usage")}
-        os.makedirs(ctx.p("ledger"), exist_ok=True)
-        with open(ctx.p("ledger", "usage.jsonl"), "a", encoding="utf-8") as f:
-            f.write(json.dumps(line, sort_keys=True) + "\n")
+        ctx.write("ledger/usage.jsonl", (json.dumps(line, sort_keys=True) + "\n").encode(), append=True)
         write_inbox(ctx)
         return True
 
@@ -961,6 +1332,8 @@ def run_engine(queue, worker_id=None, run_id=None, max_parallel=2, executor="aut
     ctx = Ctx(queue, worker_id, run_id, branch)
     ctx.preflight()
     ex = resolve_executor(executor)
+    if getattr(ex, "name", "") == "stub" and not test_mode():
+        raise EngineFault("the stub executor is only allowed in test mode (GEE_TEST_MODE=1)")
     uses_codex = getattr(ex, "name", "") == "codex"
     jobs, claimed_total, waves = [], 0, 0
     while True:
@@ -969,7 +1342,7 @@ def run_engine(queue, worker_id=None, run_id=None, max_parallel=2, executor="aut
         jobs += house
         claimed_total += len(claimed)
         for job, claim in claimed:
-            if claim["attempt"] in (job.get("test_hooks") or {}).get("crash_on_attempts", []):
+            if test_mode() and claim["attempt"] in (job.get("test_hooks") or {}).get("crash_on_attempts", []):
                 log("test hook: simulating a killed runner for %s attempt %d" % (job["id"], claim["attempt"]))
                 sys.stderr.flush()
                 os._exit(137)
@@ -983,7 +1356,7 @@ def run_engine(queue, worker_id=None, run_id=None, max_parallel=2, executor="aut
     counts = {}
     for j in jobs:
         counts[j["status"]] = counts.get(j["status"], 0) + 1
-    return {"engine": "gee 0.1", "worker_id": ctx.worker_id, "run_id": ctx.run_id, "executor": getattr(ex, "name", "custom"),
+    return {"engine": ENGINE_VERSION, "worker_id": ctx.worker_id, "run_id": ctx.run_id, "executor": getattr(ex, "name", "custom"),
             "codex_halted": ctx.halt_codex, "waves": waves, "jobs_processed": len(jobs), "statuses": counts, "jobs": jobs}
 
 
@@ -1010,7 +1383,7 @@ def status_rows(queue):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="gee.py", description="Genesis Execution Engine v0.1")
+    ap = argparse.ArgumentParser(prog="gee.py", description="Genesis Execution Engine v0.4")
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
     r.add_argument("--queue", required=True)

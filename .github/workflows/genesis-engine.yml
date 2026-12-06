@@ -35,6 +35,7 @@ jobs:
         env:
           # Sandbox only: this key is a public constant, it proves the mechanics and protects nothing.
           SEAL_MASTER_KEY: sandbox-insecure-constant-mechanics-only
+          GEE_TEST_MODE: "1"
           GEE_CUSTODY: "sandbox-insecure (mechanics only; key is readable by Claude in this scratch repo)"
         run: |
           python3 genesis-engine/engine/gee.py run --queue genesis-engine/queue --executor auto --max-parallel 2 --drain --branch "$GEE_BRANCH" --worker-id "gha-${{ github.run_id }}-${{ github.run_attempt }}" --run-id "${{ github.run_id }}" --summary-file "$RUNNER_TEMP/summary.json"
