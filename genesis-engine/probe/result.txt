@@ -1,19 +1,25 @@
-run_id=47710315787 started=2026-12-06T22:28:45Z
-=== 3. production runner script, run mode, against this scratch queue (fake codex, dummy sign-in)
-[gee-ci 22:28:45Z] mode=run engine_repo=jpmscivil-svg/genesis-identity-scratch queue=jpmscivil-svg/genesis-identity-scratch@claude/project-thread-ghm6u6
-[gee-ci 22:29:20Z] codex: id=runner
-{
-  "codex_halted": false,
-  "engine": "gee 0.1",
-  "executor": "codex",
-  "jobs": [],
-  "jobs_processed": 0,
-  "run_id": "47710315787",
-  "statuses": {},
-  "waves": 0,
-  "worker_id": "gha-47710315787-1"
-}
-[gee-ci 22:29:24Z] receipt comment posted on pull request 5
-[gee-ci 22:29:24Z] engine exit code 0
-exit=0
-finished=2026-12-06T22:29:24Z
+run_id=47711903488 started=2026-12-06T22:44:28Z
+=== 4. production runner script, SETUP mode, real codex install by the script itself, 20 s sign-in window (nobody approves)
+[gee-ci 22:44:28Z] mode=setup engine_repo=jpmscivil-svg/genesis-identity-scratch queue=jpmscivil-svg/genesis-identity-scratch@claude/project-thread-ghm6u6
+[gee-ci 22:45:21Z] codex: codex-cli 0.174.0
+[gee-ci 22:45:21Z] worker account can start codex
+[gee-ci 22:45:21Z] No Codex sign-in stored yet. Starting sign-in by code.
+[gee-ci 22:45:21Z] >>> Below, the Codex tool prints a web address and a one-time code. Open the address on your phone, sign in to ChatGPT, enter the code. This job waits up to 15 minutes. <<<
+
+Welcome to Codex [v[90m0.174.0[0m]
+[90mOpenAI's command-line coding agent[0m
+
+Follow these steps to sign in with ChatGPT using device code authorization:
+
+1. Open this link in your browser and sign in to your account
+   [94mhttps://auth.openai.com/codex/device[0m
+
+2. Enter this one-time code [90m(expires in 15 minutes)[0m
+   [94mXXXX-XXXXX(code hidden)[0m
+
+[90mContinue only if you started this login in Codex. If a website or another person gave you this code, cancel.[0m
+
+::error::sign-in by code did not complete (not approved in time, or device-code sign-in is switched off for this ChatGPT account).
+[gee-ci 22:45:41Z] FAILED: sign-in by code did not complete (not approved in time, or device-code sign-in is switched off for this ChatGPT account).
+exit=1
+finished=2026-12-06T22:45:41Z
