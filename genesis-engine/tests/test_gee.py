@@ -689,3 +689,11 @@ class ResearchAndImagesTest(unittest.TestCase):
     def test_reserved_fields_refused(self):
         base = {"id": "Q1", "created_at": "2026-12-06T00:00:00Z", "requested_by": "x", "type": "ping", "_images": ["../x"]}
         self.assertIn("reserved", gee.validate("Q1", base))
+
+
+class ForbiddenToolTest(unittest.TestCase):
+    def test_detects_mcp_items_not_answer_text(self):
+        ok = '{"type":"item.completed","item":{"type":"agent_message","text":"mcp__codex_apps__github_merge_pull_request"}}'
+        bad = '{"type":"item.started","item":{"type":"mcp_tool_call","server":"codex_apps","tool":"github_merge_pull_request"}}'
+        self.assertEqual(gee.forbidden_tool_events(ok), 0)
+        self.assertEqual(gee.forbidden_tool_events(ok + "\n" + bad), 1)

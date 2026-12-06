@@ -39,7 +39,16 @@ say "codex: $(codex --version 2>&1 | head -1)"
 sudo -n -u "$W" -H env -i PATH="$PATH" HOME="/home/$W" codex --version >/dev/null 2>&1 || fail "the worker account cannot start codex (file permissions); nothing was attempted"
 say "worker account can start codex"
 sudo -u "$W" -H mkdir -p "$WH"
-printf 'cli_auth_credentials_store = "file"\n' | sudo -u "$W" -H tee "$WH/config.toml" >/dev/null
+{ printf 'cli_auth_credentials_store = "file"\n\n[features]\n'
+  for f in apps plugins remote_plugin plugin_sharing computer_use browser_use browser_use_external browser_use_full_cdp_access in_app_browser in_app_local_automation image_generation hooks multi_agent goals tool_suggest skill_mcp_dependency_install daemon_auto_start daemon_updates; do printf '%s = false\n' "$f"; done
+} | sudo -u "$W" -H tee "$WH/config.toml" >/dev/null
+# The worker signs in with the founder's ChatGPT account; its connected apps (GitHub, Gmail, Drive...) must
+# never be reachable. Refuse to run unless Codex itself reports them off under the worker's own config.
+feat="$(sudo -n -u "$W" -H env -i PATH="$PATH" HOME="/home/$W" CODEX_HOME="$WH" codex features list 2>&1 || true)"
+for f in apps plugins computer_use browser_use; do
+  echo "$feat" | grep -Eq "^$f[[:space:]].*false[[:space:]]*$" || fail "Codex feature '$f' is not switched off for the worker; refusing to run"
+done
+say "Codex connected apps, plugins, browser and computer use are switched off for the worker"
 wcodex() { sudo -n -u "$W" -H env -i PATH="$PATH" HOME="/home/$W" CODEX_HOME="$WH" LANG=C.UTF-8 "$@"; }
 auth_sha() { sudo cat "$WH/auth.json" 2>/dev/null | sha256sum | cut -d' ' -f1; }
 put_secret() { # name repo  (value on stdin)

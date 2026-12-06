@@ -22,6 +22,32 @@ CIPHER = "openssl aes-256-cbc pbkdf2 iter 200000 md sha256"
 SCRUBBED_ENV = ("SEAL_MASTER_KEY", "REVIEW_TOKEN", "GEE_PASS", "GH_TOKEN", "GITHUB_TOKEN", "ENGINE_TOKEN", "DOORBELL_TOKEN",
                 "CODEX_AUTH_JSON", "QUEUE_TOKEN")
 ENGINE_VERSION = "gee 0.4"
+# The worker signs in with the founder's ChatGPT account. Codex then offers that account's connected apps
+# (GitHub incl. review/merge, Gmail, Drive, ...) and other agentic surfaces. None of that may reach a worker:
+# every one is switched off on each call, and a run whose log shows any app/MCP tool call is discarded.
+CODEX_DISABLED_FEATURES = ("apps", "plugins", "remote_plugin", "plugin_sharing", "computer_use", "browser_use",
+                           "browser_use_external", "browser_use_full_cdp_access", "in_app_browser",
+                           "in_app_local_automation", "image_generation", "hooks", "multi_agent", "goals",
+                           "tool_suggest", "skill_mcp_dependency_install", "daemon_auto_start", "daemon_updates")
+
+
+def forbidden_tool_events(text):
+    """Structured check of the Codex event log (not of answer text): any item whose type mentions mcp/app, or that
+    names an MCP server or the codex_apps connector."""
+    hits = 0
+    for line in text.splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        item = ev.get("item") if isinstance(ev, dict) else None
+        if not isinstance(item, dict):
+            continue
+        typ = str(item.get("type", "")).lower()
+        meta = " ".join(str(item.get(k, "")) for k in ("server", "tool", "name", "connector")).lower()
+        if "mcp" in typ or "app" in typ or "codex_apps" in meta or meta.startswith("mcp__"):
+            hits += 1
+    return hits
 USAGE_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")
 ABANDONED = "abandoned (lease expired, worker presumed dead)"
 STUB_TAG = "[STUB - not an OpenAI answer]"
@@ -902,7 +928,8 @@ class CodexExecutor:
         require_wall(worker_user(), "Codex")
         model = os.environ.get("GEE_CODEX_MODEL") or None
         last_path = os.path.join(workdir, ".last_message.txt")
-        cmd = ["codex"] + (["--search"] if job["type"] == "research_request" else []) + ["exec", "--json", "--skip-git-repo-check", "--ephemeral", "--sandbox", "workspace-write",
+        flags = [a for f in CODEX_DISABLED_FEATURES for a in ("--disable", f)]
+        cmd = ["codex"] + flags + (["--search"] if job["type"] == "research_request" else []) + ["exec", "--json", "--skip-git-repo-check", "--ephemeral", "--sandbox", "workspace-write",
                "-C", workdir, "-o", last_path]
         if job["type"] == "analysis_task" and isinstance(job.get("output_schema"), dict):
             write_json(os.path.join(workdir, ".output_schema.json"), job["output_schema"])
@@ -918,6 +945,9 @@ class CodexExecutor:
         finally:
             if job["type"] in EXCLUSIVE_TYPES:   # nothing else runs beside a seal: stop every worker process
                 kill_user(worker_user())
+        if forbidden_tool_events(out):
+            raise JobFinal("failed", "FORBIDDEN_TOOL_USED", "the worker's log shows an app or MCP tool call; answer "
+                           "discarded and the engine stops using Codex for this run", halt=True)
         usage, last, errors = parse_codex_jsonl(out)
         info = {"usage": clean_usage(usage), "model": model or reported_model(out) or "default (not reported by codex)",
                 "executor_version": "codex-cli " + self.version(), "web_search": job["type"] == "research_request",

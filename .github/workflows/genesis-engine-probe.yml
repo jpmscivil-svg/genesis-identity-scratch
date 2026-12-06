@@ -25,7 +25,10 @@ jobs:
           sudo chmod 600 /home/gee-worker/.codex/auth.json
           python3 genesis-engine/probe/wall_probe.py 2>&1 | tee "$RUNNER_TEMP/probe.txt"
           (umask 022; npm install -g @openai/codex@0.174.0 >/dev/null 2>&1)
-          echo "=== enabled features (default)"; codex features list 2>&1 | awk '$NF=="true"'
-          H=$(mktemp -d); printf '[features]\napps = false\ncomputer_use = false\nbrowser_use = false\nbrowser_use_external = false\nbrowser_use_full_cdp_access = false\n' > $H/config.toml
-          echo "=== enabled features (with engine config)"; CODEX_HOME=$H codex features list 2>&1 | awk '$NF=="true"'
-          echo "=== with --disable flags"; codex --disable apps --disable computer_use features list 2>&1 | grep -E "^(apps|computer_use) " 
+          echo "=== engine flags accepted by codex 0.174.0"
+          python3 -c "import sys; sys.path.insert(0,'genesis-engine/engine'); import gee; print(' '.join(a for f in gee.CODEX_DISABLED_FEATURES for a in ('--disable', f)))" > /tmp/flags
+          codex $(cat /tmp/flags) --search exec --help >/dev/null 2>&1 && echo "PASS flags accepted" || { echo "FAIL flags rejected"; codex $(cat /tmp/flags) exec --help 2>&1 | tail -3; }
+          echo "=== gee-ci feature check against worker config"
+          H=$(mktemp -d); sed -n "/cli_auth_credentials_store/,/tee/p" genesis-engine/engine/gee-ci.sh | head -3 > /tmp/cfgsnip; cat /tmp/cfgsnip
+          { printf 'cli_auth_credentials_store = "file"\n\n[features]\n'; for f in $(python3 -c "import sys; sys.path.insert(0,'genesis-engine/engine'); import gee; print(' '.join(gee.CODEX_DISABLED_FEATURES))"); do printf '%s = false\n' "$f"; done; } > $H/config.toml
+          CODEX_HOME=$H codex features list 2>&1 | grep -E "^(apps|plugins|computer_use|browser_use|image_generation|hooks|goals) "
