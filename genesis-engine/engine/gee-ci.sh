@@ -93,6 +93,7 @@ printf '[http "https://github.com/"]\n\textraheader = %s\n' "$GIT_CONFIG_VALUE_0
 unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
 git -C "$work/q" config user.name "genesis-engine[bot]"; git -C "$work/q" config user.email "genesis-engine@users.noreply.github.com"
 export GEE_WORKER_USER="$W" GEE_WORKER_CODEX_HOME="$WH" GEE_WORKER_PATH="$PATH"
+export GEE_REVIEW_REPOS="${GEE_REVIEW_REPOS:-}"
 export GEE_CUSTODY="founder-only repository secret in $ENGINE_REPO; Claude has no access to that repository"
 rc=0
 python3 "$HERE/gee.py" run --queue "$work/q/$QUEUE_DIR" --executor codex --max-parallel "${GEE_PARALLEL:-2}" --drain \

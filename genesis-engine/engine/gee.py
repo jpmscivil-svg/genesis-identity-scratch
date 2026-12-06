@@ -12,14 +12,14 @@ from concurrent.futures import ThreadPoolExecutor
 
 SUBDIRS = ("requests", "claims", "attempts", "receipts", "artifacts", "bundles", "commitments",
            "released", "freezes", "ledger", "inbox", "kick")
-ALLOWED_TYPES = ("ping", "analysis_task", "document_review_request", "seal_request",
+ALLOWED_TYPES = ("codex_review_request", "ping", "analysis_task", "document_review_request", "seal_request",
                  "release_request", "synthetic_task")
 EXCLUSIVE_TYPES = ("seal_request", "release_request")
 EXECUTOR_TYPES = ("ping", "analysis_task", "document_review_request", "seal_request")
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$")
 ORDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 CIPHER = "openssl aes-256-cbc pbkdf2 iter 200000 md sha256"
-SCRUBBED_ENV = ("SEAL_MASTER_KEY", "GEE_PASS", "GH_TOKEN", "GITHUB_TOKEN", "ENGINE_TOKEN", "DOORBELL_TOKEN",
+SCRUBBED_ENV = ("SEAL_MASTER_KEY", "REVIEW_TOKEN", "GEE_PASS", "GH_TOKEN", "GITHUB_TOKEN", "ENGINE_TOKEN", "DOORBELL_TOKEN",
                 "CODEX_AUTH_JSON", "QUEUE_TOKEN")
 ABANDONED = "abandoned (lease expired, worker presumed dead)"
 STUB_TAG = "[STUB - not an OpenAI answer]"
@@ -736,6 +736,61 @@ def h_synthetic(ctx, job, claim, wd, ex):
     return {"result": {"sha256": sha256_hex(json.dumps(job.get("payload"), sort_keys=True).encode()), "slept": work}}
 
 
+# ---------------------------------------------------------------- codex_review_request (deterministic, no AI)
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+REVIEW_PHRASE = "@codex review"
+
+
+def github_api(method, path, body=None):
+    """Tiny GitHub REST client for the review token. The token never leaves this process."""
+    import urllib.request, urllib.error
+    tok = os.environ.get("REVIEW_TOKEN")
+    if not tok:
+        raise blocked("REVIEW_TOKEN_MISSING", "no review token is configured for this engine")
+    req = urllib.request.Request("https://api.github.com" + path, method=method,
+                                 data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"Authorization": "Bearer " + tok, "Accept": "application/vnd.github+json",
+                                          "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "genesis-engine"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read().decode() or "null")
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403, 404):
+            raise blocked("REVIEW_TOKEN_NO_ACCESS", "GitHub answered %d for %s %s" % (e.code, method, path.split("?")[0]))
+        raise ExecError("GITHUB_HTTP_%d" % e.code, "GitHub answered %d" % e.code)
+    except OSError as e:
+        raise ExecError("GITHUB_UNREACHABLE", type(e).__name__)
+
+
+def h_codex_review(ctx, job, claim, wd, ex):
+    """Post one "@codex review" on an open PR whose head is exactly the expected commit. Never anything else."""
+    repo, pr, want = job.get("repo"), job.get("pr"), str(job.get("expected_head_sha", "")).lower()
+    allowed = [r.strip() for r in os.environ.get("GEE_REVIEW_REPOS", "").split(",") if r.strip()]
+    if not isinstance(repo, str) or not isinstance(pr, int) or isinstance(pr, bool) or not SHA_RE.match(want):
+        raise blocked("INVALID_FIELDS", "codex_review_request needs repo (owner/name), pr (number), expected_head_sha (40 hex)")
+    if repo not in allowed:
+        raise blocked("REPO_NOT_ALLOWED", "%s is not on this engine's review allow-list" % repo)
+    p = github_api("GET", "/repos/%s/pulls/%d" % (repo, pr))
+    head = (p.get("head") or {}).get("sha")
+    if p.get("state") != "open" or p.get("merged"):
+        raise blocked("PR_NOT_OPEN", "pull request %s#%d is %s" % (repo, pr, "merged" if p.get("merged") else p.get("state")))
+    if head != want:
+        raise blocked("HEAD_MOVED", "head is %s, request expects %s" % (head, want))
+    commit = github_api("GET", "/repos/%s/commits/%s" % (repo, head))
+    head_time = parse_ts(((commit.get("commit") or {}).get("committer") or {}).get("date"))
+    for page in range(1, 11):
+        cs = github_api("GET", "/repos/%s/issues/%d/comments?per_page=100&page=%d" % (repo, pr, page))
+        for c in cs:
+            if c.get("body", "").strip().lower().startswith(REVIEW_PHRASE) and parse_ts(c["created_at"]) >= head_time:
+                return {"result": {"repo": repo, "pr": pr, "head_sha": head, "posted": False,
+                                   "already_requested_by_comment": c.get("id"), "url": c.get("html_url")}}
+        if len(cs) < 100:
+            break
+    c = github_api("POST", "/repos/%s/issues/%d/comments" % (repo, pr), {"body": REVIEW_PHRASE})
+    return {"result": {"repo": repo, "pr": pr, "head_sha": head, "posted": True, "comment_id": c.get("id"),
+                       "url": c.get("html_url")}}
+
+
 def order_of(job):
     order = job.get("order")
     if not isinstance(order, str) or not ORDER_RE.match(order):
@@ -836,7 +891,7 @@ def h_release(ctx, job, claim, wd, ex):
                        "released_to": "released/%s/" % order, "files_count": len(files)}, "files": files}
 
 
-HANDLERS = {"ping": h_ping, "analysis_task": h_analysis, "document_review_request": h_review,
+HANDLERS = {"codex_review_request": h_codex_review, "ping": h_ping, "analysis_task": h_analysis, "document_review_request": h_review,
             "seal_request": h_seal, "release_request": h_release, "synthetic_task": h_synthetic}
 
 

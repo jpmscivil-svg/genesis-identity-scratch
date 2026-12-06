@@ -518,3 +518,61 @@ class CodexTests(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CodexReviewRequestTest(unittest.TestCase):
+    """codex_review_request is deterministic: exact head, allow-list, no duplicate, one comment, nothing else."""
+    SHA = "a" * 40
+
+    def run_job(self, job, pulls=None, comments=(), allowed="o/r"):
+        import gee
+        calls = []
+        pulls = pulls or {"state": "open", "merged": False, "head": {"sha": self.SHA}}
+
+        def fake(method, path, body=None):
+            calls.append((method, path, body))
+            if "/pulls/" in path:
+                return pulls
+            if "/commits/" in path:
+                return {"commit": {"committer": {"date": "2026-12-06T20:00:00Z"}}}
+            if method == "GET" and "/comments" in path:
+                return list(comments)
+            return {"id": 99, "html_url": "u"}
+        old, gee.github_api = gee.github_api, fake
+        os.environ["GEE_REVIEW_REPOS"] = allowed
+        try:
+            return gee.h_codex_review(None, job, None, None, None), calls
+        finally:
+            gee.github_api = old
+            os.environ.pop("GEE_REVIEW_REPOS", None)
+
+    def job(self, **kw):
+        j = {"id": "Q1", "type": "codex_review_request", "repo": "o/r", "pr": 7, "expected_head_sha": self.SHA}
+        j.update(kw)
+        return j
+
+    def test_posts_exactly_one_comment(self):
+        out, calls = self.run_job(self.job())
+        posts = [c for c in calls if c[0] != "GET"]
+        self.assertEqual(posts, [("POST", "/repos/o/r/issues/7/comments", {"body": "@codex review"})])
+        self.assertTrue(out["result"]["posted"])
+
+    def test_no_duplicate_after_head(self):
+        out, calls = self.run_job(self.job(), comments=[{"id": 5, "body": "@codex review", "created_at": "2026-12-06T21:00:00Z"}])
+        self.assertFalse(out["result"]["posted"])
+        self.assertEqual([c for c in calls if c[0] != "GET"], [])
+
+    def test_older_request_does_not_count(self):
+        out, _ = self.run_job(self.job(), comments=[{"id": 5, "body": "@codex review", "created_at": "2026-12-06T19:00:00Z"}])
+        self.assertTrue(out["result"]["posted"])
+
+    def test_refusals(self):
+        import gee
+        cases = [(self.job(repo="x/y"), {}, "REPO_NOT_ALLOWED"),
+                 (self.job(expected_head_sha="b" * 40), {}, "HEAD_MOVED"),
+                 (self.job(), {"pulls": {"state": "closed", "merged": True, "head": {"sha": self.SHA}}}, "PR_NOT_OPEN"),
+                 (self.job(pr="7"), {}, "INVALID_FIELDS")]
+        for job, kw, code in cases:
+            with self.assertRaises(gee.JobFinal) as cm:
+                self.run_job(job, **kw)
+            self.assertEqual(cm.exception.diag["code"], code)
