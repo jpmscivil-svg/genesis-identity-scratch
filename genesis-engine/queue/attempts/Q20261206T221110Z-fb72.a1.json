@@ -1,0 +1,12 @@
+{
+  "attempt": 1,
+  "diagnostic": {
+    "code": "TIMEOUT",
+    "exit_code": null,
+    "log_tail": null,
+    "message": "executor exceeded timeout of 5s"
+  },
+  "id": "Q20261206T221110Z-fb72",
+  "outcome": "timeout",
+  "worker_id": "gha-47708540265-1"
+}
