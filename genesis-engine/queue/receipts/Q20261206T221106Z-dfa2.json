@@ -1,0 +1,38 @@
+{
+  "artifacts": [
+    {
+      "bytes": 77,
+      "path": "artifacts/Q20261206T221106Z-dfa2/review.md",
+      "sha256": "b45e29065002d94b1d18a37dafe16e8ea4db3ea9fc5037da2baf05036fa4f118"
+    }
+  ],
+  "attempt": 1,
+  "attempts_history": [
+    {
+      "attempt": 1,
+      "diagnostic": null,
+      "outcome": "done",
+      "worker_id": "gha-47708540265-1"
+    }
+  ],
+  "claimed_at": "2026-12-06T22:12:02.531Z",
+  "diagnostic": null,
+  "executor": "stub",
+  "finished_at": "2026-12-06T22:12:04.102Z",
+  "id": "Q20261206T221106Z-dfa2",
+  "model": "stub",
+  "needs_founder": null,
+  "queue_wait_s": 55.531,
+  "result": {
+    "answer": "[STUB - not an OpenAI answer] no real review was performed of 1 document(s).",
+    "full_answer": "artifacts/Q20261206T221106Z-dfa2/review.md",
+    "truncated": false
+  },
+  "run_id": "47708540265",
+  "run_s": 0.001,
+  "started_at": "2026-12-06T22:12:04.101Z",
+  "status": "done",
+  "type": "document_review_request",
+  "usage": null,
+  "worker_id": "gha-47708540265-1"
+}
