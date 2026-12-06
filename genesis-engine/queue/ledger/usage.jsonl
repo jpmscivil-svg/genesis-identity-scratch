@@ -12,3 +12,4 @@
 {"attempt": 2, "executor": "none", "id": "Q20261206T221113Z-ae2c", "run_s": 10.018, "status": "done", "time": "2026-12-06T22:13:51.720Z", "tokens": null, "type": "synthetic_task"}
 {"attempt": 1, "executor": "none", "id": "Q20261206T221330Z-e693", "run_s": 0.0, "status": "blocked", "time": "2026-12-06T22:13:54.893Z", "tokens": null, "type": "release_request"}
 {"attempt": 1, "executor": "none", "id": "Q20261206T221435Z-363b", "run_s": 0.123, "status": "done", "time": "2026-12-06T22:14:47.377Z", "tokens": null, "type": "release_request"}
+{"attempt": 1, "executor": "stub", "id": "Q20261206T222804Z-d1b0", "run_s": 0.0, "status": "done", "time": "2026-12-06T22:28:19.109Z", "tokens": null, "type": "ping"}
