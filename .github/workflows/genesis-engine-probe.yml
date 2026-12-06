@@ -5,9 +5,6 @@ on:
   push:
     branches: [ "claude/project-thread-ghm6u6" ]
     paths: [ "genesis-engine/probe/trigger.txt" ]
-  pull_request:
-    types: [ opened, synchronize, reopened ]
-    paths: [ "genesis-engine/probe/trigger.txt" ]
 permissions:
   contents: write
 jobs:

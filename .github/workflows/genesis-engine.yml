@@ -6,9 +6,6 @@ on:
   push:
     branches: [ "claude/project-thread-ghm6u6" ]
     paths: [ "genesis-engine/queue/requests/**", "genesis-engine/queue/kick/**", "genesis-engine/queue/freezes/**" ]
-  pull_request:
-    types: [ opened, synchronize, reopened ]
-    paths: [ "genesis-engine/queue/requests/**", "genesis-engine/queue/kick/**", "genesis-engine/queue/freezes/**" ]
 env:
   GEE_BRANCH: ${{ github.head_ref || github.ref_name }}
 permissions: { contents: write, pull-requests: write, issues: write }
