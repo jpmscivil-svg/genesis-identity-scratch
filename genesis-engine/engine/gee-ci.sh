@@ -22,6 +22,10 @@ fail() { echo "::error::$*"; say "FAILED: $*"; exit 1; }
 say "mode=$MODE engine_repo=$ENGINE_REPO queue=$QUEUE_REPO@$QUEUE_BRANCH"
 id "$W" >/dev/null 2>&1 || sudo useradd -m -s /bin/bash "$W"
 if sudo -n -u "$W" sudo -n true 2>/dev/null; then fail "worker account has sudo rights; refusing to continue"; fi
+# Ubuntu 24.04 runners block unprivileged user namespaces by default, which stops Codex's own sandbox
+# (bubblewrap) from starting: Codex then cannot read or write its work folder. Allow them for this
+# throw-away machine so Codex's sandbox works inside the worker-account wall (two layers, not one).
+sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0 >/dev/null 2>&1 || say "note: could not relax the user-namespace restriction"
 # Install with a normal umask: this script runs with umask 077, and files installed that way would be
 # unreadable by the worker account ("Permission denied" when the worker starts codex).
 command -v codex >/dev/null 2>&1 || (umask 022; npm install -g "@openai/codex@$CODEX_VERSION" >/dev/null 2>&1 || sudo npm install -g "@openai/codex@$CODEX_VERSION" >/dev/null)
@@ -118,7 +122,8 @@ if not n:
     print("- no job finished in this run")
 print("\nengine run %s, exit code %s" % (run, os.environ["RC"]))
 PY
-pr="$(GH_TOKEN="$ENGINE_TOKEN" gh api "repos/$QUEUE_REPO/pulls?head=${QUEUE_REPO%%/*}:${QUEUE_BRANCH}&state=open" --jq '.[0].number // empty' 2>/dev/null || true)"
+pr="$(tr -cd '0-9' < "$work/q/$QUEUE_DIR/CHANNEL_PR" 2>/dev/null || true)"   # queue says where to report
+[ -n "$pr" ] || pr="$(GH_TOKEN="$ENGINE_TOKEN" gh api "repos/$QUEUE_REPO/pulls?head=${QUEUE_REPO%%/*}:${QUEUE_BRANCH}&state=open" --jq '.[0].number // empty' 2>/dev/null || true)"
 if [ -n "$pr" ] && [ -s "$work/comment.md" ]; then GH_TOKEN="$ENGINE_TOKEN" gh api "repos/$QUEUE_REPO/issues/$pr/comments" -F body=@"$work/comment.md" --silent && say "receipt comment posted on pull request $pr" || say "WARNING: could not post the receipt comment"; fi
 rm -rf "$work"
 say "engine exit code $rc"

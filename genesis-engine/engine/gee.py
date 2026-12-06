@@ -569,8 +569,11 @@ def codex_prompt(job):
     if t == "ping":
         return "Reply with exactly: PONG %s" % job.get("nonce")
     if t == "analysis_task":
-        return ("You are a verification worker. Input files, if any, are under ./inputs/. Do the task below and give "
-                "your complete answer as your final message.\n\nTASK:\n%s" % job.get("prompt"))
+        files = "\n".join("- inputs/%s" % (i.get("path") if isinstance(i, dict) else i) for i in job.get("inputs") or [])
+        return ("You are a verification worker. %s Do the task below and give your complete answer as your final "
+                "message.\n\nTASK:\n%s" % (("The input files are at these exact paths, relative to the current "
+                                             "directory:\n%s\n" % files) if files else "There are no input files.",
+                                            job.get("prompt")))
     if t == "document_review_request":
         docs = "\n".join("- inputs/%s" % d.get("path") for d in job.get("documents") or [])
         return ("You are an independent reviewer. Read these documents (already hash-verified):\n%s\n\nRequest:\n%s\n\n"
@@ -691,10 +694,18 @@ def h_ping(ctx, job, claim, wd, ex):
     return {"result": {"echo": job.get("nonce"), "answer": r["answer"]}, "usage": r.get("usage"), "model": r.get("model")}
 
 
+NO_ACCESS = re.compile(r"(could ?n.?t|can ?not|unable to) (access|read|open|find)|sandbox (failed|setup)|"
+                       r"please (upload|paste|attach)", re.I)
+
+
 def answer_job(ctx, job, wd, ex, inputs, name):
     copy_inputs(ctx, wd, inputs)
     r = ex.run(job, wd, job.get("timeout_s", 600))
     answer = r["answer"] if isinstance(r["answer"], str) else json.dumps(r["answer"], indent=2)
+    if inputs and NO_ACCESS.search(answer[:600]):
+        # The worker answered, but says it could not read its inputs: a non-answer must never pass as "done".
+        raise JobFinal("failed", "WORKER_COULD_NOT_READ_INPUTS",
+                       "the worker reported it could not read its inputs: %s" % redact(answer[:300]))
     if name == "answer.md" and isinstance(job.get("output_schema"), dict):
         try:
             json.loads(answer)
