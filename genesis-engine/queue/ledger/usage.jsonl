@@ -3,3 +3,4 @@
 {"attempt": 1, "executor": "none", "id": "Q20261206T221103Z-0615", "run_s": 20.015, "status": "done", "time": "2026-12-06T22:11:53.632Z", "tokens": null, "type": "synthetic_task"}
 {"attempt": 1, "executor": "stub", "id": "Q20261206T221105Z-7288", "run_s": 2.293, "status": "done", "time": "2026-12-06T22:12:00.693Z", "tokens": null, "type": "seal_request"}
 {"attempt": 1, "executor": "stub", "id": "Q20261206T221106Z-dfa2", "run_s": 0.001, "status": "done", "time": "2026-12-06T22:12:04.102Z", "tokens": null, "type": "document_review_request"}
+{"attempt": 1, "executor": "stub", "id": "Q20261206T221107Z-a788", "run_s": 0.001, "status": "blocked", "time": "2026-12-06T22:12:04.102Z", "tokens": null, "type": "document_review_request"}

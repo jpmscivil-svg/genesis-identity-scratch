@@ -1,0 +1,44 @@
+{
+  "artifacts": [],
+  "attempt": 1,
+  "attempts_history": [
+    {
+      "attempt": 1,
+      "diagnostic": {
+        "code": "INPUT_HASH_MISMATCH",
+        "exit_code": null,
+        "log_tail": null,
+        "message": "sha256 of inputs/WO-SYN1-spec.md is 69fbc3c503278ea28cd328b2f9e143ddee90c06bf5c393b75da17a3a5f7d5e35, request says 0000"
+      },
+      "outcome": "blocked",
+      "worker_id": "gha-47708540265-1"
+    }
+  ],
+  "claimed_at": "2026-12-06T22:12:02.531Z",
+  "diagnostic": {
+    "code": "INPUT_HASH_MISMATCH",
+    "exit_code": null,
+    "log_tail": null,
+    "message": "sha256 of inputs/WO-SYN1-spec.md is 69fbc3c503278ea28cd328b2f9e143ddee90c06bf5c393b75da17a3a5f7d5e35, request says 0000"
+  },
+  "executor": "stub",
+  "finished_at": "2026-12-06T22:12:04.102Z",
+  "id": "Q20261206T221107Z-a788",
+  "model": null,
+  "needs_founder": {
+    "options": [
+      "fix the cause and queue a new request under a new id",
+      "drop the job"
+    ],
+    "question": "Job ended blocked (INPUT_HASH_MISMATCH): sha256 of inputs/WO-SYN1-spec.md is 69fbc3c503278ea28cd328b2f9e143ddee90c06bf5c393b75da17a3a5f7d5e35, request says 0000. How should this proceed?"
+  },
+  "queue_wait_s": 54.531,
+  "result": null,
+  "run_id": "47708540265",
+  "run_s": 0.001,
+  "started_at": "2026-12-06T22:12:04.101Z",
+  "status": "blocked",
+  "type": "document_review_request",
+  "usage": null,
+  "worker_id": "gha-47708540265-1"
+}
