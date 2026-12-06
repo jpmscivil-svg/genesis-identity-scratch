@@ -1,0 +1,44 @@
+{
+  "artifacts": [],
+  "attempt": 1,
+  "attempts_history": [
+    {
+      "attempt": 1,
+      "diagnostic": {
+        "code": "NO_FREEZE_RECORD",
+        "exit_code": null,
+        "log_tail": null,
+        "message": "freezes/WO-SYN1.json does not exist or is unreadable"
+      },
+      "outcome": "blocked",
+      "worker_id": "gha-47708769463-1"
+    }
+  ],
+  "claimed_at": "2026-12-06T22:13:53.318Z",
+  "diagnostic": {
+    "code": "NO_FREEZE_RECORD",
+    "exit_code": null,
+    "log_tail": null,
+    "message": "freezes/WO-SYN1.json does not exist or is unreadable"
+  },
+  "executor": "none",
+  "finished_at": "2026-12-06T22:13:54.893Z",
+  "id": "Q20261206T221330Z-e693",
+  "model": null,
+  "needs_founder": {
+    "options": [
+      "fix the cause and queue a new request under a new id",
+      "drop the job"
+    ],
+    "question": "Job ended blocked (NO_FREEZE_RECORD): freezes/WO-SYN1.json does not exist or is unreadable. How should this proceed?"
+  },
+  "queue_wait_s": 23.318,
+  "result": null,
+  "run_id": "47708769463",
+  "run_s": 0.0,
+  "started_at": "2026-12-06T22:13:54.893Z",
+  "status": "blocked",
+  "type": "release_request",
+  "usage": null,
+  "worker_id": "gha-47708769463-1"
+}
