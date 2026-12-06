@@ -31,6 +31,7 @@ jobs:
       #   run: npm install -g @openai/codex
       # -------------------------------------------------------------------------------------------
       - name: Run the engine
+        id: engine
         env:
           # Sandbox only: this key is a public constant, it proves the mechanics and protects nothing.
           SEAL_MASTER_KEY: sandbox-insecure-constant-mechanics-only
@@ -41,27 +42,34 @@ jobs:
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
+          ENGINE_OUTCOME: ${{ steps.engine.outcome }}
         run: |
           pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls?head=${GITHUB_REPOSITORY_OWNER}:${GEE_BRANCH}&state=open" --jq '.[0].number // empty' || true)
           if [ -z "$pr" ]; then echo "No open pull request for this branch; nothing to post."; exit 0; fi
-          python3 - "$RUNNER_TEMP/summary.json" > "$RUNNER_TEMP/comment.md" <<'PY'
-          import json, os, sys
+          # Built from the receipts in git (not from the in-memory summary), so a run that died
+          # part-way still reports the jobs it finished.
+          git fetch -q origin "$GEE_BRANCH" && git reset -q --hard "origin/$GEE_BRANCH" || true
+          python3 - > "$RUNNER_TEMP/comment.md" <<'PY'
+          import glob, json, os
+          run = os.environ.get("GITHUB_RUN_ID")
           print("genesis-engine receipt")
           print()
-          try:
-              with open(sys.argv[1]) as f:
-                  jobs = json.load(f).get("jobs", [])
-          except (OSError, ValueError):
-              jobs = None
-          if jobs is None:
-              print("- no summary was produced (engine fault or cancelled run); see the workflow log")
-          elif not jobs:
+          n = 0
+          for f in sorted(glob.glob("genesis-engine/queue/receipts/*.json")):
+              try:
+                  j = json.load(open(f))
+              except (OSError, ValueError):
+                  continue
+              if str(j.get("run_id")) != run:
+                  continue
+              n += 1
+              code = (j.get("diagnostic") or {}).get("code")
+              print("- `%s` %s: **%s** (attempt %s, executor %s, %s s)%s" % (
+                  j.get("id"), j.get("type"), j.get("status"), j.get("attempt"), j.get("executor"),
+                  j.get("run_s"), " code `%s`" % code if code else ""))
+          if not n:
               print("- no job finished in this run")
-          for j in jobs or []:
-              line = "- `%s` %s: **%s** (attempt %s, executor %s, %s s)" % (
-                  j.get("id"), j.get("type"), j.get("status"), j.get("attempt"), j.get("executor"), j.get("run_s"))
-              print(line + (" code `%s`" % j["code"] if j.get("code") else ""))
           print()
-          print("run id: %s" % os.environ.get("GITHUB_RUN_ID"))
+          print("run id: %s, engine step: %s" % (run, os.environ.get("ENGINE_OUTCOME")))
           PY
           gh api "repos/$GITHUB_REPOSITORY/issues/$pr/comments" -F body=@"$RUNNER_TEMP/comment.md" --silent
