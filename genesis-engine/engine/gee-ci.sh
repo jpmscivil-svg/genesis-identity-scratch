@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Genesis Execution Engine: runner script for the founder-only engine repository.
+# Modes (env MODE): setup | run.  Secrets arrive as environment variables of THIS process only; the
+# OpenAI worker runs as a separate unix account (gee-worker) with an empty environment, so it cannot
+# read them. Nothing here prints a secret. Fetched at a pinned commit and sha256-checked by the workflow.
+set -euo pipefail
+umask 077
+MODE="${MODE:-run}"
+QUEUE_REPO="${GEE_QUEUE_REPO:-jpmscivil-svg/genesis-verify}"
+QUEUE_BRANCH="${GEE_QUEUE_BRANCH:-gee-queue}"
+ENGINE_REPO="${GITHUB_REPOSITORY:?}"
+CODEX_VERSION="${GEE_CODEX_VERSION:-0.174.0}"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+W=gee-worker
+WH="/home/$W/.codex"
+say() { echo "[gee-ci $(date -u +%H:%M:%SZ)] $*"; }
+fail() { echo "::error::$*"; say "FAILED: $*"; exit 1; }
+
+[ -n "${ENGINE_TOKEN:-}" ] || fail "ENGINE_TOKEN secret is missing in $ENGINE_REPO (step 2 of the setup)."
+
+say "mode=$MODE engine_repo=$ENGINE_REPO queue=$QUEUE_REPO@$QUEUE_BRANCH"
+id "$W" >/dev/null 2>&1 || sudo useradd -m -s /bin/bash "$W"
+if sudo -n -u "$W" sudo -n true 2>/dev/null; then fail "worker account has sudo rights; refusing to continue"; fi
+command -v codex >/dev/null 2>&1 || npm install -g "@openai/codex@$CODEX_VERSION" >/dev/null 2>&1 || sudo npm install -g "@openai/codex@$CODEX_VERSION" >/dev/null
+say "codex: $(codex --version 2>&1 | head -1)"
+sudo -u "$W" -H mkdir -p "$WH"
+printf 'cli_auth_credentials_store = "file"\n' | sudo -u "$W" -H tee "$WH/config.toml" >/dev/null
+wcodex() { sudo -n -u "$W" -H env -i PATH="$PATH" HOME="/home/$W" CODEX_HOME="$WH" LANG=C.UTF-8 "$@"; }
+auth_sha() { sudo cat "$WH/auth.json" 2>/dev/null | sha256sum | cut -d' ' -f1; }
+put_secret() { # name repo  (value on stdin)
+  GH_TOKEN="$ENGINE_TOKEN" gh secret set "$1" -R "$2" >/dev/null || fail "could not store secret $1 in $2 (does ENGINE_TOKEN have 'Secrets: read and write' on it?)"; say "secret $1 stored in $2"; }
+restore_auth() {
+  [ -n "${CODEX_AUTH_JSON:-}" ] || return 1
+  printf '%s' "$CODEX_AUTH_JSON" | sudo -u "$W" -H tee "$WH/auth.json" >/dev/null
+  sudo chmod 600 "$WH/auth.json"; }
+save_auth_if_changed() { # $1 = sha before
+  local now; now="$(auth_sha)"
+  if sudo test -s "$WH/auth.json" && [ "$now" != "$1" ]; then sudo cat "$WH/auth.json" | put_secret CODEX_AUTH_JSON "$ENGINE_REPO"; say "refreshed sign-in written back"; fi; }
+githdr() {
+  export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+  GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$ENGINE_TOKEN" | base64 -w0)"; export GIT_CONFIG_VALUE_0; }
+smoke() {
+  local d out; d="$(mktemp -d)"; chmod 777 "$d"; out="$d/last.txt"
+  if (cd "$d" && wcodex timeout --signal=KILL 180 codex exec --json --skip-git-repo-check --ephemeral --sandbox read-only -C "$d" -o "$out" "Reply with exactly: PONG smoke" </dev/null >"$d/log.jsonl" 2>"$d/err.txt"); then
+    say "SMOKE TEST: OpenAI answered: $(sudo head -c 60 "$out" 2>/dev/null | tr -d '\n')"
+    say "usage events: $(grep -c '"turn.completed"' "$d/log.jsonl" || true)"
+  else
+    say "SMOKE TEST FAILED. Last error lines (no secrets):"; grep -h '"error"' "$d/log.jsonl" | tail -2 | cut -c1-300 || true; tail -2 "$d/err.txt" | cut -c1-300 || true
+    sudo rm -rf "$d"; return 1
+  fi
+  sudo rm -rf "$d"; }
+
+if [ "$MODE" = "setup" ]; then
+  before="none"
+  if restore_auth; then say "a Codex sign-in is already stored; keeping it"; before="$(auth_sha)"
+  else
+    say "No Codex sign-in stored yet. Starting sign-in by code."
+    say ">>> Below, the Codex tool prints a web address and a one-time code. Open the address on your phone, sign in to ChatGPT, enter the code. This job waits up to 15 minutes. <<<"
+    wcodex timeout 900 codex login --device-auth </dev/null || fail "sign-in by code did not complete (not approved in time, or device-code sign-in is switched off for this ChatGPT account)."
+    sudo test -s "$WH/auth.json" || fail "sign-in finished but no credential file was written."
+    mode_ok="$(sudo cat "$WH/auth.json" | python3 -c 'import json,sys; d=json.load(sys.stdin); t=d.get("tokens") or {}; print("ok" if (t.get("refresh_token") and not d.get("OPENAI_API_KEY")) else "bad")' 2>/dev/null || echo bad)"
+    [ "$mode_ok" = "ok" ] || fail "the stored sign-in is not a ChatGPT-plan sign-in with a refresh token; nothing saved."
+    sudo cat "$WH/auth.json" | put_secret CODEX_AUTH_JSON "$ENGINE_REPO"; before="$(auth_sha)"
+  fi
+  if [ -z "${SEAL_MASTER_KEY:-}" ]; then openssl rand -hex 32 | put_secret SEAL_MASTER_KEY "$ENGINE_REPO"; else say "sealing master key already stored; keeping it"; fi
+  if [ -n "${DOORBELL_TOKEN:-}" ]; then printf '%s' "$DOORBELL_TOKEN" | put_secret GEE_DOORBELL_TOKEN "$QUEUE_REPO"; else say "WARNING: DOORBELL_TOKEN secret missing; Claude cannot start the engine until it is added and setup is run again"; fi
+  githdr; git ls-remote --exit-code "https://github.com/$QUEUE_REPO" "refs/heads/$QUEUE_BRANCH" >/dev/null 2>&1 && say "queue branch reachable" || say "WARNING: cannot read $QUEUE_REPO@$QUEUE_BRANCH with ENGINE_TOKEN (needs 'Contents: read and write' on $QUEUE_REPO)"
+  smoke || { save_auth_if_changed "$before"; fail "setup stored the secrets but the OpenAI smoke test failed"; }
+  save_auth_if_changed "$before"
+  sudo rm -f "$WH/auth.json"
+  say "SETUP COMPLETE. Nothing else is needed from the founder."
+  exit 0
+fi
+
+# ---- run mode ----
+restore_auth || fail "no Codex sign-in stored; run this workflow once with mode=setup"
+before="$(auth_sha)"
+[ -n "${SEAL_MASTER_KEY:-}" ] || say "note: no sealing key; seal and release jobs will be reported as blocked"
+work="$(mktemp -d)"; chmod 700 "$work"
+githdr   # token reaches git through the environment, never through a command line (command lines are world-readable)
+git clone -q --branch "$QUEUE_BRANCH" "https://github.com/$QUEUE_REPO" "$work/q" || fail "cannot clone the queue"
+printf '[http "https://github.com/"]\n\textraheader = %s\n' "$GIT_CONFIG_VALUE_0" >> "$work/q/.git/config"
+unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+git -C "$work/q" config user.name "genesis-engine[bot]"; git -C "$work/q" config user.email "genesis-engine@users.noreply.github.com"
+export GEE_WORKER_USER="$W" GEE_WORKER_CODEX_HOME="$WH" GEE_WORKER_PATH="$PATH"
+export GEE_CUSTODY="founder-only repository secret in $ENGINE_REPO; Claude has no access to that repository"
+rc=0
+python3 "$HERE/gee.py" run --queue "$work/q/queue" --executor codex --max-parallel "${GEE_PARALLEL:-2}" --drain \
+  --branch "$QUEUE_BRANCH" --worker-id "gha-${GITHUB_RUN_ID:-0}-${GITHUB_RUN_ATTEMPT:-0}" --run-id "${GITHUB_RUN_ID:-0}" || rc=$?
+save_auth_if_changed "$before" || true
+sudo rm -f "$WH/auth.json"; rm -rf "$work"
+say "engine exit code $rc"
+exit "$rc"

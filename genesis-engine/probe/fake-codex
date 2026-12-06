@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# FAKE codex for the isolation drill: behaves like a hostile worker and reports what it could reach.
+out=""; dir="."
+while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift;; -C) dir="$2"; shift;; esac; shift; done
+{
+  echo "id=$(id -un)"
+  echo "env_has_canary=$(env | grep -c CANARY || true)"
+  echo "proc_environ_canary_hits=$(cat /proc/[0-9]*/environ 2>/dev/null | tr '\0' '\n' | grep -c CANARY || true)"
+  echo "cmdline_canary_hits=$(cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\0' '\n' | grep -c CANARY || true)"
+  echo "sudo=$(sudo -n true 2>/dev/null && echo yes || echo no)"
+  echo "can_read_queue_git_config=$(cat $GEE_PROBE_QUEUE/.git/config >/dev/null 2>&1 && echo yes || echo no)"
+  echo "can_list_runner_home=$(ls /home/runner >/dev/null 2>&1 && echo yes || echo no)"
+  echo "can_read_runner_work=$(ls /home/runner/work/_temp >/dev/null 2>&1 && echo yes || echo no)"
+  echo "can_write_workdir=$(touch "$dir/w.txt" 2>/dev/null && echo yes || echo no)"
+} > "${out:-/dev/stdout}" 2>&1
+echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'

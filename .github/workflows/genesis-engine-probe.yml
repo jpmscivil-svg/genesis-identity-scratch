@@ -1,6 +1,5 @@
 name: genesis-engine-probe
-# Scratch probe for the Genesis Execution Engine (thread "Build the Genesis Execution Engine").
-# Harmless: installs the Codex CLI on a hosted runner and records how it behaves with NO credentials.
+# Scratch probes for the Genesis Execution Engine. No credentials exist in this repository.
 on:
   push:
     branches: [ "claude/project-thread-ghm6u6" ]
@@ -10,28 +9,40 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-        with: { ref: "${{ github.head_ref || github.ref_name }}" }
+        with: { ref: "${{ github.ref_name }}" }
       - name: probe
         run: |
-          out=genesis-engine/probe/result.txt
+          out="$GITHUB_WORKSPACE/genesis-engine/probe/result.txt"
           {
-            echo "run_id=$GITHUB_RUN_ID started=$(date -u +%FT%TZ) runner=$RUNNER_NAME os=$ImageOS"
-            node -v; python3 -V; openssl version
-            t0=$(date +%s)
-            npm install -g @openai/codex 2>&1 | tail -3
-            echo "install_seconds=$(( $(date +%s) - t0 ))"
-            codex --version
-            echo "--- codex login --help"
-            codex login --help 2>&1 | head -60
-            echo "--- codex --help"
-            codex --help 2>&1 | head -60
-            echo "--- login status"
-            codex login status 2>&1 | head -5; echo "exit=$?"
+            echo "run_id=$GITHUB_RUN_ID started=$(date -u +%FT%TZ)"
+            echo "=== 1. device-code sign-in output (nobody approves it; the code expires unused)"
+            npm install -g @openai/codex@0.174.0 >/dev/null 2>&1; codex --version
+            sudo useradd -m -s /bin/bash gee-worker
+            sudo -u gee-worker -H mkdir -p /home/gee-worker/.codex
+            echo 'cli_auth_credentials_store = "file"' | sudo -u gee-worker -H tee /home/gee-worker/.codex/config.toml >/dev/null
+            sudo -n -u gee-worker -H env -i PATH="$PATH" HOME=/home/gee-worker CODEX_HOME=/home/gee-worker/.codex timeout 25 codex login --device-auth </dev/null 2>&1 | sed -E 's/[A-Z0-9]{4,5}-[A-Z0-9]{4,6}/XXXX-XXXXX(code hidden)/g' | head -30
+            echo "exit=${PIPESTATUS[0]}"
+            echo "=== 2. worker-account wall: hostile fake codex run by the real engine"
+            sudo mkdir -p /opt/fake && sudo cp genesis-engine/probe/fake-codex /opt/fake/codex && sudo chmod 755 /opt/fake/codex
+            umask 077
+            T="$(mktemp -d)"; git init -q --bare "$T/remote.git"; git clone -q "$T/remote.git" "$T/q" 2>/dev/null
+            cd "$T/q"; git config user.name t; git config user.email t@t; git checkout -q -b main
+            mkdir -p queue/requests; for d in claims attempts receipts artifacts bundles commitments released freezes ledger inbox kick inputs; do mkdir -p queue/$d; touch queue/$d/.gitkeep; done
+            echo '{"id":"QISO-1","created_at":"2026-12-06T22:00:00Z","requested_by":"probe","type":"ping","nonce":"n1"}' > queue/requests/QISO-1.json
+            printf '# toy\nImplement clamp.\n' > queue/inputs/spec.md
+            echo "{\"id\":\"QISO-2\",\"created_at\":\"2026-12-06T22:00:01Z\",\"requested_by\":\"probe\",\"type\":\"seal_request\",\"order\":\"WO-ISO\",\"max_attempts\":1,\"spec\":{\"path\":\"inputs/spec.md\",\"sha256\":\"$(sha256sum queue/inputs/spec.md | cut -d' ' -f1)\"}}" > queue/requests/QISO-2.json
+            git add -A; git commit -qm init; git push -q origin main
+            export SEAL_MASTER_KEY=CANARY-seal-key ENGINE_TOKEN=CANARY-engine-token GEE_WORKER_USER=gee-worker GEE_WORKER_PATH="/opt/fake:$PATH" GEE_PROBE_QUEUE="$T/q"
+            PATH="/opt/fake:$PATH" python3 "$GITHUB_WORKSPACE/genesis-engine/engine/gee.py" run --queue "$T/q/queue" --executor codex --drain --branch main 2>&1 | tail -25
+            echo "--- ping receipt answer (what the hostile worker could reach):"
+            python3 -c "import json;print(json.load(open('$T/q/queue/receipts/QISO-1.json'))['result']['answer'])"
+            echo "--- seal receipt (fake worker writes no bundle, so it must fail cleanly):"
+            python3 -c "import json;j=json.load(open('$T/q/queue/receipts/QISO-2.json'));print(j['status'],j['diagnostic'])"
             echo "finished=$(date -u +%FT%TZ)"
-          } > "$GITHUB_WORKSPACE/$out" 2>&1 || true
+          } > "$out" 2>&1 || true
           cd "$GITHUB_WORKSPACE"
           git config user.name "genesis-engine[bot]"; git config user.email "genesis-engine@users.noreply.github.com"
-          git add "$out" && git commit -m "genesis-engine probe result (run $GITHUB_RUN_ID)" && git pull -q --rebase && git push
+          git add genesis-engine/probe/result.txt && git commit -m "genesis-engine probe result (run $GITHUB_RUN_ID)" && git pull -q --rebase && git push

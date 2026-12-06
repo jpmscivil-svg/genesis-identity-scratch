@@ -19,7 +19,8 @@ EXECUTOR_TYPES = ("ping", "analysis_task", "document_review_request", "seal_requ
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$")
 ORDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 CIPHER = "openssl aes-256-cbc pbkdf2 iter 200000 md sha256"
-SCRUBBED_ENV = ("SEAL_MASTER_KEY", "GEE_PASS", "GH_TOKEN", "GITHUB_TOKEN")
+SCRUBBED_ENV = ("SEAL_MASTER_KEY", "GEE_PASS", "GH_TOKEN", "GITHUB_TOKEN", "ENGINE_TOKEN", "DOORBELL_TOKEN",
+                "CODEX_AUTH_JSON", "QUEUE_TOKEN")
 ABANDONED = "abandoned (lease expired, worker presumed dead)"
 STUB_TAG = "[STUB - not an OpenAI answer]"
 STUB_MARKER = "GEE-STUB-SEALED-TEST-MARKER-5d1c"
@@ -109,12 +110,52 @@ def child_env(extra=None):
     return env
 
 
-def run_child(cmd, cwd, timeout, env=None):
+def worker_user():
+    """Optional OS-level wall: when GEE_WORKER_USER names another unix account, every process that runs
+    model-written or model-driven code (codex exec, calibration) runs as that account, with an empty
+    environment. It then cannot read the engine's environment (/proc/<pid>/environ), tokens or queue clone."""
+    return os.environ.get("GEE_WORKER_USER") or None
+
+
+def open_to_worker(path):
+    """Make a work folder usable by the worker account (no-op without one)."""
+    if worker_user():
+        subprocess.run(["chmod", "-R", "a+rwX", path], check=False)
+
+
+def remove_tree(path):
+    shutil.rmtree(path, ignore_errors=True)
+    if worker_user() and os.path.exists(path):   # files owned by the worker account
+        subprocess.run(["sudo", "-n", "rm", "-rf", path], check=False)
+
+
+def as_worker(cmd, timeout, extra_env=None):
+    """Wrap cmd to run as the worker account with a minimal, explicit environment."""
+    w = worker_user()
+    if not w:
+        return cmd
+    env = {"PATH": os.environ.get("GEE_WORKER_PATH") or os.environ.get("PATH", ""), "HOME": "/home/" + w,
+           "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
+    if os.environ.get("GEE_WORKER_CODEX_HOME"):
+        env["CODEX_HOME"] = os.environ["GEE_WORKER_CODEX_HOME"]
+    env.update(extra_env or {})
+    return (["sudo", "-n", "-u", w, "-H", "env", "-i"] + ["%s=%s" % kv for kv in sorted(env.items())]
+            + ["timeout", "--signal=KILL", str(int(timeout))] + cmd)
+
+
+def run_child(cmd, cwd, timeout, env=None, worker=False):
     """Run a child in its own process group; kill the whole group on timeout."""
+    if worker and worker_user():
+        open_to_worker(cwd)
+        cmd, timeout_outer = as_worker(cmd, timeout), timeout + 20
+    else:
+        timeout_outer = timeout
     p = subprocess.Popen(cmd, cwd=cwd, env=env if env is not None else child_env(), stdin=subprocess.DEVNULL,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     try:
-        out, err = p.communicate(timeout=timeout)
+        out, err = p.communicate(timeout=timeout_outer)
+        if worker and worker_user() and p.returncode == 137:   # killed by the inner `timeout`
+            raise ExecError("TIMEOUT", "executor exceeded timeout of %ss" % timeout, outcome="timeout")
     except subprocess.TimeoutExpired:
         try:
             os.killpg(p.pid, signal.SIGKILL)
@@ -449,7 +490,7 @@ def calibrate(bundle):
             env = {"PATH": os.environ.get("PATH", ""), "HOME": scratch, "PYTHONDONTWRITEBYTECODE": "1"}
             try:
                 rc, _, err = run_child([sys.executable, "-m", "unittest", "discover", "-s", ".", "-p", "test_*.py"],
-                                       scratch, 120, env)
+                                       scratch, 120, env, worker=True)
             except ExecError:
                 rc, err = 124, ""
             rcs[name] = rc
@@ -457,7 +498,7 @@ def calibrate(bundle):
                 m = re.search(r"Ran (\d+) test", err)
                 count = int(m.group(1)) if m else 0
         finally:
-            shutil.rmtree(scratch, ignore_errors=True)
+            remove_tree(scratch)
     if rcs["good"] != 0 or rcs["bad"] == 0 or count == 0:
         raise JobFinal("failed", "CALIBRATION_FAILED", "good.py exit %s (must be 0), bad.py exit %s (must be non-zero), "
                        "%d test(s); nothing sealed" % (rcs["good"], rcs["bad"], count))
@@ -590,7 +631,7 @@ class CodexExecutor:
         if model:
             cmd += ["-m", model]
         try:
-            rc, out, err = run_child(cmd + [codex_prompt(job)], workdir, timeout)
+            rc, out, err = run_child(cmd + [codex_prompt(job)], workdir, timeout, worker=True)
         except FileNotFoundError:
             raise JobFinal("blocked", "CODEX_NOT_INSTALLED", "the codex binary is not on PATH", halt=True)
         write_bytes(os.path.join(workdir, ".codex_log.jsonl"), out.encode())   # stays in the temp workdir
@@ -810,7 +851,7 @@ def process(ctx, ex, job, claim):
         status, final = "error", False
         diag = {"code": "ENGINE_EXCEPTION", "message": type(e).__name__, "exit_code": None, "log_tail": None}
     finally:
-        shutil.rmtree(wd, ignore_errors=True)
+        remove_tree(wd)
     finished = now()
     run_s = round((finished - started).total_seconds(), 3)
     ex_name = getattr(ex, "name", "custom") if typ in EXECUTOR_TYPES else "none"
