@@ -25,6 +25,6 @@ jobs:
           sudo chmod 600 /home/gee-worker/.codex/auth.json
           python3 genesis-engine/probe/wall_probe.py 2>&1 | tee "$RUNNER_TEMP/probe.txt"
           (umask 022; npm install -g @openai/codex@0.174.0 >/dev/null 2>&1)
-          echo "=== codex --help (search)"; codex --help 2>&1 | grep -i -B1 -A3 "search" || echo "no search in codex --help"
-          echo "=== codex exec --help (search)"; codex exec --help 2>&1 | grep -i -B1 -A3 "search" || echo "no search in codex exec --help"
-          echo "=== codex exec --help (image)"; codex exec --help 2>&1 | grep -i -A2 "image" || true
+          echo "=== codex features list"; codex features list 2>&1 | head -80 || true
+          echo "=== codex --help (enable/disable/config)"; codex --help 2>&1 | grep -i -B1 -A3 "enable\|disable\|--config\|apps\|connector" || true
+          echo "=== codex exec --help full"; codex exec --help 2>&1 | head -120
