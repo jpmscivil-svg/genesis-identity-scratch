@@ -1,5 +1,5 @@
 name: genesis-engine
-# Genesis Execution Engine v0.1: sweeps the job queue in genesis-engine/queue.
+# Genesis Execution Engine (stub bench, test mode): sweeps the job queue in genesis-engine/queue.
 # Triggered by new requests, a kick file, or a freeze record. Pushes made by the engine use the
 # default token and therefore do NOT retrigger this workflow (intended).
 on:
