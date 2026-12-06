@@ -15,3 +15,4 @@
 {"attempt": 1, "executor": "stub", "id": "Q20261206T222804Z-d1b0", "run_s": 0.0, "status": "done", "time": "2026-12-06T22:28:19.109Z", "tokens": null, "type": "ping"}
 {"attempt": 1, "executor": "stub", "id": "Q20261206T234858Z-b120", "run_s": 0.001, "status": "done", "time": "2026-12-06T23:49:11.494Z", "tokens": null, "type": "ping"}
 {"attempt": 1, "executor": "stub", "id": "Q20261206T234859Z-0497", "run_s": 2.833, "status": "done", "time": "2026-12-06T23:49:18.033Z", "tokens": null, "type": "seal_request"}
+{"attempt": 1, "executor": "none", "id": "Q20261206T234900Z-eff6", "run_s": 1.019, "status": "done", "time": "2026-12-06T23:49:22.689Z", "tokens": null, "type": "synthetic_task"}
