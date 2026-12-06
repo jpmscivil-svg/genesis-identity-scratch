@@ -1,25 +1,62 @@
-run_id=47711903488 started=2026-12-06T22:44:28Z
-=== 4. production runner script, SETUP mode, real codex install by the script itself, 20 s sign-in window (nobody approves)
-[gee-ci 22:44:28Z] mode=setup engine_repo=jpmscivil-svg/genesis-identity-scratch queue=jpmscivil-svg/genesis-identity-scratch@claude/project-thread-ghm6u6
-[gee-ci 22:45:21Z] codex: codex-cli 0.174.0
-[gee-ci 22:45:21Z] worker account can start codex
-[gee-ci 22:45:21Z] No Codex sign-in stored yet. Starting sign-in by code.
-[gee-ci 22:45:21Z] >>> Below, the Codex tool prints a web address and a one-time code. Open the address on your phone, sign in to ChatGPT, enter the code. This job waits up to 15 minutes. <<<
+run_id=47713703842 started=2026-12-06T23:02:21Z
+=== 5. Codex sandbox on this runner, as an unprivileged worker account
+codex-cli 0.174.0
+Run commands within a Codex-provided sandbox
 
-Welcome to Codex [v[90m0.174.0[0m]
-[90mOpenAI's command-line coding agent[0m
+Usage: codex sandbox [OPTIONS] [COMMAND]... [COMMAND]
 
-Follow these steps to sign in with ChatGPT using device code authorization:
+Commands:
+  uninstall  Remove the legacy Windows sandbox's machine-wide accounts and network rules
+  help       Print this message or the help of the given subcommand(s)
 
-1. Open this link in your browser and sign in to your account
-   [94mhttps://auth.openai.com/codex/device[0m
+Arguments:
+  [COMMAND]...
+          Full command args to run under the Linux sandbox
 
-2. Enter this one-time code [90m(expires in 15 minutes)[0m
-   [94mXXXX-XXXXX(code hidden)[0m
+Options:
+  -c, --config <key=value>
+          Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`.
+          Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed
+          as TOML. If it fails to parse as TOML, the raw string is used as a literal.
+          
+          Examples: - `-c model="o3"` - `-c 'sandbox_permissions=["disk-full-read-access"]'` - `-c
+          shell_environment_policy.inherit=all`
 
-[90mContinue only if you started this login in Codex. If a website or another person gave you this code, cancel.[0m
+      --transparent-tcp
+          Route outbound TCP through the managed SOCKS proxy
 
-::error::sign-in by code did not complete (not approved in time, or device-code sign-in is switched off for this ChatGPT account).
-[gee-ci 22:45:41Z] FAILED: sign-in by code did not complete (not approved in time, or device-code sign-in is switched off for this ChatGPT account).
-exit=1
-finished=2026-12-06T22:45:41Z
+      --enable <FEATURE>
+          Enable a feature (repeatable). Equivalent to `-c features.<name>=true`
+
+      --sandbox-state-json <JSON>
+          Opaque JSON value from `codex/sandbox-state` to apply directly
+
+--- kernel.apparmor_restrict_unprivileged_userns=1
+--- A: sandbox as worker, default kernel setting
+bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted
+exit=0
+bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted
+exit=0
+bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted
+exit=0
+--- B: after sysctl kernel.apparmor_restrict_unprivileged_userns=0
+kernel.apparmor_restrict_unprivileged_userns = 0
+
+thread 'main' (2) panicked at linux-sandbox/src/linux_run_main.rs:1391:5:
+Failed to execvp linux: Permission denied (os error 13)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+exit=0
+
+thread 'main' (2) panicked at linux-sandbox/src/linux_run_main.rs:1391:5:
+Failed to execvp linux: Permission denied (os error 13)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+exit=0
+hello
+exit=0
+--- C: as runner user, with sysctl
+
+thread 'main' (2) panicked at linux-sandbox/src/linux_run_main.rs:1391:5:
+Failed to execvp linux: No such file or directory (os error 2)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+exit=0
+finished=2026-12-06T23:02:54Z
