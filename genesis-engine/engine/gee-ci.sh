@@ -68,6 +68,8 @@ if [ "$MODE" = "setup" ]; then
   smoke || { save_auth_if_changed "$before"; fail "setup stored the secrets but the OpenAI smoke test failed"; }
   save_auth_if_changed "$before"
   sudo rm -f "$WH/auth.json"
+  pr="$(GH_TOKEN="$ENGINE_TOKEN" gh api "repos/$QUEUE_REPO/pulls?head=${QUEUE_REPO%%/*}:${QUEUE_BRANCH}&state=open" --jq '.[0].number // empty' 2>/dev/null || true)"
+  if [ -n "$pr" ]; then GH_TOKEN="$ENGINE_TOKEN" gh api "repos/$QUEUE_REPO/issues/$pr/comments" -f body="genesis-engine setup complete: sign-in stored, sealing key stored, OpenAI smoke test passed (engine run ${GITHUB_RUN_ID:-0})." --silent && say "told the queue channel that setup is complete" || say "WARNING: could not comment on the queue pull request (needs 'Issues: read and write' on $QUEUE_REPO)"; fi
   say "SETUP COMPLETE. Nothing else is needed from the founder."
   exit 0
 fi
