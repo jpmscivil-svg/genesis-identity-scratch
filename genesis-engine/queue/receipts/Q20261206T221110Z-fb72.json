@@ -1,0 +1,55 @@
+{
+  "artifacts": [],
+  "attempt": 2,
+  "attempts_history": [
+    {
+      "attempt": 1,
+      "diagnostic": {
+        "code": "TIMEOUT",
+        "exit_code": null,
+        "log_tail": null,
+        "message": "executor exceeded timeout of 5s"
+      },
+      "outcome": "timeout",
+      "worker_id": "gha-47708540265-1"
+    },
+    {
+      "attempt": 2,
+      "diagnostic": {
+        "code": "TIMEOUT",
+        "exit_code": null,
+        "log_tail": null,
+        "message": "executor exceeded timeout of 5s"
+      },
+      "outcome": "timeout",
+      "worker_id": "gha-47708540265-1"
+    }
+  ],
+  "claimed_at": null,
+  "diagnostic": {
+    "code": "MAX_ATTEMPTS_EXHAUSTED",
+    "exit_code": null,
+    "log_tail": null,
+    "message": "all 2 attempt(s) used without a result"
+  },
+  "executor": "none",
+  "finished_at": "2026-12-06T22:12:24.030Z",
+  "id": "Q20261206T221110Z-fb72",
+  "model": null,
+  "needs_founder": {
+    "options": [
+      "fix the cause and queue a new request under a new id",
+      "drop the job"
+    ],
+    "question": "Job ended failed (MAX_ATTEMPTS_EXHAUSTED): all 2 attempt(s) used without a result. How should this proceed?"
+  },
+  "queue_wait_s": null,
+  "result": null,
+  "run_id": "47708540265",
+  "run_s": null,
+  "started_at": null,
+  "status": "failed",
+  "type": "synthetic_task",
+  "usage": null,
+  "worker_id": "gha-47708540265-1"
+}
