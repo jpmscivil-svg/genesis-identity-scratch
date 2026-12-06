@@ -678,3 +678,14 @@ class HardeningV04Test(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ResearchAndImagesTest(unittest.TestCase):
+    def test_research_prompt_and_flag(self):
+        p = gee.codex_prompt({"type": "research_request", "prompt": "Q?", "inputs": []})
+        self.assertIn("web search", p)
+        self.assertIn("Q?", p)
+
+    def test_reserved_fields_refused(self):
+        base = {"id": "Q1", "created_at": "2026-12-06T00:00:00Z", "requested_by": "x", "type": "ping", "_images": ["../x"]}
+        self.assertIn("reserved", gee.validate("Q1", base))

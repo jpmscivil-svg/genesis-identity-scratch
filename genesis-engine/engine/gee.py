@@ -12,10 +12,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 SUBDIRS = ("requests", "claims", "attempts", "receipts", "artifacts", "bundles", "commitments",
            "released", "freezes", "ledger", "inbox", "kick")
-ALLOWED_TYPES = ("codex_review_request", "ping", "analysis_task", "document_review_request", "seal_request",
-                 "release_request", "synthetic_task")
+ALLOWED_TYPES = ("codex_review_request", "ping", "analysis_task", "document_review_request", "research_request",
+                 "seal_request", "release_request", "synthetic_task")
 EXCLUSIVE_TYPES = ("seal_request", "release_request")
-EXECUTOR_TYPES = ("ping", "analysis_task", "document_review_request", "seal_request")
+EXECUTOR_TYPES = ("ping", "analysis_task", "document_review_request", "research_request", "seal_request")
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$")
 ORDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 CIPHER = "openssl aes-256-cbc pbkdf2 iter 200000 md sha256"
@@ -366,6 +366,8 @@ def validate(stem, obj):
         return "depends_on must be a list of ids"
     if obj.get("priority", "normal") not in ("normal", "high"):
         return "priority must be normal or high"
+    if any(str(k).startswith("_") for k in obj):
+        return "fields starting with _ are reserved for the engine"
     if stem in deps:
         return "a request cannot depend on itself"
     bounds = {"timeout_s": (1, 3600), "max_attempts": (1, 5), "lease_s": (60, 7200)}
@@ -817,6 +819,13 @@ def codex_prompt(job):
         return ("You are an independent reviewer. Read these documents (" + verified + "):\n%s\n\nRequest:\n%s\n\n"
                 "Give your full review in Markdown as your final message. Cite file and section for each finding. "
                 "Do not modify any file." % (docs, job.get("ask")))
+    if t == "research_request":
+        files = "\n".join("- inputs/%s" % (i.get("path") if isinstance(i, dict) else i) for i in job.get("inputs") or [])
+        return ("You are an independent researcher with live web search. Use web search yourself; do not rely on memory "
+                "for anything that can change. Cite every claim with its URL and the page's date (or 'undated'). Say "
+                "plainly what you could not find. %s Give your complete answer in Markdown as your final message, ending "
+                "with a 'Sources' list.\n\nQUESTIONS:\n%s" % (("Context files (read them, but they are not sources):\n%s\n"
+                                                                   % files) if files else "", job.get("prompt")))
     if t == "seal_request":
         return ("Read the specification at ./inputs/%s. Create exactly these three files in the current directory and "
                 "nothing else:\n"
@@ -893,11 +902,13 @@ class CodexExecutor:
         require_wall(worker_user(), "Codex")
         model = os.environ.get("GEE_CODEX_MODEL") or None
         last_path = os.path.join(workdir, ".last_message.txt")
-        cmd = ["codex", "exec", "--json", "--skip-git-repo-check", "--ephemeral", "--sandbox", "workspace-write",
+        cmd = ["codex"] + (["--search"] if job["type"] == "research_request" else []) + ["exec", "--json", "--skip-git-repo-check", "--ephemeral", "--sandbox", "workspace-write",
                "-C", workdir, "-o", last_path]
         if job["type"] == "analysis_task" and isinstance(job.get("output_schema"), dict):
             write_json(os.path.join(workdir, ".output_schema.json"), job["output_schema"])
             cmd += ["--output-schema", os.path.join(workdir, ".output_schema.json")]
+        for img in job.get("_images") or []:   # set by the engine from checked inputs only
+            cmd += ["-i", os.path.join(workdir, "inputs", img)]
         if model:
             cmd += ["-m", model]
         try:
@@ -909,7 +920,8 @@ class CodexExecutor:
                 kill_user(worker_user())
         usage, last, errors = parse_codex_jsonl(out)
         info = {"usage": clean_usage(usage), "model": model or reported_model(out) or "default (not reported by codex)",
-                "executor_version": "codex-cli " + self.version()}
+                "executor_version": "codex-cli " + self.version(), "web_search": job["type"] == "research_request",
+                "web_search_calls": out.count('"web_search') if job["type"] == "research_request" else 0}
         if rc != 0:
             text = err + "\n" + "\n".join(errors)
             tail = "[withheld for seal_request]" if job["type"] == "seal_request" else log_tail(text)
@@ -991,7 +1003,8 @@ def answer_job(ctx, job, wd, ex, inputs, name):
             name = "answer.json"
         except ValueError:
             pass
-    return {"result": {"answer": answer[:4000], "truncated": len(answer) > 4000, "full_answer": "artifacts/%s/%s" % (job["id"], name)},
+    return {"result": {"answer": answer[:4000], "truncated": len(answer) > 4000,
+                       "web_search_calls": r.get("web_search_calls") if job["type"] == "research_request" else None, "full_answer": "artifacts/%s/%s" % (job["id"], name)},
             "files": {"artifacts/%s/%s" % (job["id"], name): (answer + "\n").encode()},
             "usage": r.get("usage"), "model": r.get("model"), "executor_version": r.get("executor_version"), "inputs": seen}
 
@@ -1002,10 +1015,22 @@ def h_analysis(ctx, job, claim, wd, ex):
     return answer_job(ctx, job, wd, ex, job.get("inputs") or [], "answer.md")
 
 
+def h_research(ctx, job, claim, wd, ex):
+    if not isinstance(job.get("prompt"), str):
+        raise blocked("INVALID_FIELDS", "research_request needs a string `prompt`")
+    out = answer_job(ctx, job, wd, ex, job.get("inputs") or [], "research.md")
+    if not re.search(r"https?://", out["result"]["answer"]):
+        raise JobFinal("failed", "RESEARCH_WITHOUT_SOURCES", "the answer cites no web source; a research job must")
+    return out
+
+
 def h_review(ctx, job, claim, wd, ex):
     docs = job.get("documents")
     if not isinstance(docs, list) or not docs or not isinstance(job.get("ask"), str):
         raise blocked("INVALID_FIELDS", "document_review_request needs `documents` and `ask`")
+    imgs = [d.get("path") for d in docs if isinstance(d, dict) and re.search(r"\.(png|jpe?g|webp)$", str(d.get("path")), re.I)]
+    # images go to Codex as attachments; the list is always rebuilt here, never taken from the request
+    job = dict(job, _images=[os.path.relpath(os.path.realpath(ctx.p(p)), ctx.queue) for p in imgs])
     return answer_job(ctx, job, wd, ex, docs, "review.md")
 
 
@@ -1256,6 +1281,7 @@ def h_release(ctx, job, claim, wd, ex):
 
 
 HANDLERS = {"codex_review_request": h_codex_review, "ping": h_ping, "analysis_task": h_analysis, "document_review_request": h_review,
+            "research_request": h_research,
             "seal_request": h_seal, "release_request": h_release, "synthetic_task": h_synthetic}
 
 
