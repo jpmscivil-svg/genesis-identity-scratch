@@ -212,14 +212,14 @@ def remove_tree(path):
         _sudo("rm", "-rf", "--one-file-system", path)
 
 
-def as_user(user, cmd, timeout, extra_env=None, net=True):
+def as_user(user, cmd, timeout, extra_env=None, net=True, cwd=None):
     """Wrap cmd to run as `user` with a minimal, explicit environment (and optionally no network)."""
     env = {"PATH": os.environ.get("GEE_WORKER_PATH") or os.environ.get("PATH", ""), "HOME": "/home/" + user,
            "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
     if user == worker_user() and os.environ.get("GEE_WORKER_CODEX_HOME"):
         env["CODEX_HOME"] = os.environ["GEE_WORKER_CODEX_HOME"]
     env.update(extra_env or {})
-    inner = ["env", "-i"] + ["%s=%s" % kv for kv in sorted(env.items())] + ["timeout", "--signal=KILL", str(int(timeout))] + cmd
+    inner = ["env", "-i"] + (["-C", cwd] if cwd else []) + ["%s=%s" % kv for kv in sorted(env.items())] + ["timeout", "--signal=KILL", str(int(timeout))] + cmd
     if net:
         return ["sudo", "-n", "-u", user, "-H"] + inner
     return ["sudo", "-n", "unshare", "--net", "--", "runuser", "-u", user, "--"] + inner
@@ -230,11 +230,11 @@ def run_child(cmd, cwd, timeout, env=None, user=None, net=True, extra_env=None):
     that account inside a folder only it can use, and the folder is handed back before this returns."""
     if user:
         hand_to(user, cwd)
-        cmd, timeout_outer = as_user(user, cmd, timeout, extra_env, net), timeout + 20
+        cmd, timeout_outer = as_user(user, cmd, timeout, extra_env, net, cwd), timeout + 20
     else:
         timeout_outer = timeout
     try:
-        p = subprocess.Popen(cmd, cwd=cwd, env=env if env is not None else child_env(), stdin=subprocess.DEVNULL,
+        p = subprocess.Popen(cmd, cwd="/" if user else cwd, env=env if env is not None else child_env(), stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         try:
             out, err = p.communicate(timeout=timeout_outer)
