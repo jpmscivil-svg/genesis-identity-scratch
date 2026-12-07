@@ -1952,11 +1952,12 @@ def process(ctx, ex, job, claim, gate=None):
 
     if not ctx.mutate(fn, "gee: %s %s a%d %s" % ("receipt" if final else "attempt", rid, n, status)):
         log("%s attempt %d superseded; result discarded (receipts are write-once)" % (rid, n))
-    elif out.get("regate") and out.get("_published_status") == "done":
-        post_release_check(ctx, job, rid)
         entry.update(status="superseded", code=None)
-    elif out.get("_published_status") and out["_published_status"] != status:
-        entry.update(status=out["_published_status"])
+    else:
+        if out.get("regate") and out.get("_published_status") == "done":
+            post_release_check(ctx, job, rid)
+        if out.get("_published_status") and out["_published_status"] != status:
+            entry.update(status=out["_published_status"])
     return entry
 
 
