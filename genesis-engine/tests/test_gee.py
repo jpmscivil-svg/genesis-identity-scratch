@@ -502,10 +502,17 @@ class SealTests(Base):
         release("NO_FREEZE_AUTHORS", env={"GEE_FREEZE_AUTHORS": ""})
         release("NO_RELEASE_TARGET", env={"GEE_RELEASE_TARGETS": ""})
         release("NO_RELEASE_TARGET", env={"GEE_RELEASE_TARGETS": "WO-R7=o/r#5,bad entry"})
+        release("NO_RELEASE_TARGET", env={"GEE_RELEASE_TARGETS": "WO-R7=o/r#5,,X=o/r#6"})
+        release("NO_RELEASE_TARGET", env={"GEE_RELEASE_TARGETS": "wo-r7=o/r#5,WO-R7=o/r#5"})
+        release("NO_RELEASE_TARGET", env={"GEE_RELEASE_TARGETS": "wo-r7=o/r#5"})
         release("RELEASE_TARGET_MISMATCH", env={"GEE_RELEASE_TARGETS": "WO-R7=o/r#6"})
         state["body"] = "Frozen.\n" + line
         release("FREEZE_COMMENT_INVALID")
         state["body"] = "```\n" + line + "\n```"
+        release("FREEZE_COMMENT_INVALID")
+        state["body"] = "    " + line
+        release("FREEZE_COMMENT_INVALID")
+        state["body"] = line + "\n\n"
         release("FREEZE_COMMENT_INVALID")
         state["body"], state["login"] = line, "someone-else"
         release("FREEZE_COMMENT_INVALID")
@@ -515,9 +522,23 @@ class SealTests(Base):
         state["pull_calls"], state["move_after"] = 0, 2     # gate + in-transaction re-gate pass, head moves right after
         rid, r = release(None)
         self.assertEqual(r["status"], "done")
-        inc = os.path.join(self.pull(), "incidents", rid + ".json")
-        self.assertTrue(os.path.exists(inc), "a head change right after publication is recorded as an incident")
-        self.assertEqual(gee.read_json(inc)["diagnostic"]["code"], "HEAD_MOVED")
+        ver = os.path.join(self.pull(), "verifications", rid + ".json")
+        v = gee.read_json(ver)
+        self.assertEqual((v["outcome"], v["diagnostic"]["code"]), ("mismatch", "HEAD_MOVED"))
+        # a clean release: verified, with the published bytes checked against the receipt
+        state["pull_calls"], state["move_after"], state["body"] = 0, None, line + "\n"
+        rid2, r2 = release(None)
+        self.assertEqual(gee.read_json(os.path.join(self.pull(), "verifications", rid2 + ".json"))["outcome"], "verified")
+        # observation failure: inconclusive, and the next run re-checks it (runner died after push, too)
+        def broken(*a, **k):
+            raise gee.blocked("GITHUB_UNAVAILABLE", "x")
+        with mock.patch.dict(os.environ, base), mock.patch.object(gee, "github_api", broken):
+            ctx = gee.Ctx(w, "W", "W")
+            self.assertEqual(gee.post_release_check(ctx, gee.read_json(os.path.join(self.rq, "requests", rid2 + ".json")), rid2),
+                             "inconclusive")
+        with mock.patch.dict(os.environ, base), mock.patch.object(gee, "github_api", api):
+            self.work(w)
+        self.assertEqual(gee.read_json(os.path.join(self.pull(), "verifications", rid2 + ".json"))["outcome"], "verified")
 
 
 class CodexTests(Base):

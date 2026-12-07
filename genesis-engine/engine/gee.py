@@ -21,7 +21,7 @@ ORDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 CIPHER = "openssl aes-256-cbc pbkdf2 iter 200000 md sha256"
 SCRUBBED_ENV = ("SEAL_MASTER_KEY", "REVIEW_TOKEN", "GEE_PASS", "GH_TOKEN", "GITHUB_TOKEN", "ENGINE_TOKEN", "DOORBELL_TOKEN",
                 "CODEX_AUTH_JSON", "QUEUE_TOKEN")
-ENGINE_VERSION = "gee 0.7"
+ENGINE_VERSION = "gee 0.7.1"
 # The worker signs in with the founder's ChatGPT account. Codex then offers that account's connected apps
 # (GitHub incl. review/merge, Gmail, Drive, ...) and other agentic surfaces. None of that may reach a worker:
 # every one is switched off on each call, and a run whose log shows any app/MCP tool call is discarded.
@@ -1747,14 +1747,19 @@ RELEASE_TARGET_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]{0,80})=([A-Za-z0-9_
 
 
 def release_targets():
-    """Founder-pinned mapping order -> (repo, pr) from GEE_RELEASE_TARGETS ("ORDER=owner/repo#pr,..."). A malformed
-    entry disables every release (fail closed)."""
-    out = {}
-    for part in [x.strip() for x in os.environ.get("GEE_RELEASE_TARGETS", "").split(",") if x.strip()]:
+    """Founder-pinned mapping order -> (repo, pr) from GEE_RELEASE_TARGETS ("ORDER=owner/repo#pr,..."). Orders match
+    exactly (case-sensitive, as seal storage does). A malformed or empty entry, or the same order twice in any letter
+    case, disables every release (fail closed)."""
+    raw = os.environ.get("GEE_RELEASE_TARGETS", "").strip()
+    if not raw:
+        return {}
+    out, seen = {}, set()
+    for part in [x.strip() for x in raw.split(",")]:
         m = RELEASE_TARGET_RE.match(part)
-        if not m:
+        if not m or m.group(1).lower() in seen:
             return {}
-        out[m.group(1).lower()] = (m.group(2).lower(), int(m.group(3)))
+        seen.add(m.group(1).lower())
+        out[m.group(1)] = (m.group(2).lower(), int(m.group(3)))
     return out
 
 
@@ -1806,7 +1811,7 @@ def release_gate(ctx, job):
     authors = freeze_authors()
     if not authors:
         raise blocked("NO_FREEZE_AUTHORS", "GEE_FREEZE_AUTHORS is not configured; releases are refused")
-    target = release_targets().get(order.lower())
+    target = release_targets().get(order)
     if target is None:
         raise blocked("NO_RELEASE_TARGET", "the founder's workflow names no release target for order %s "
                       "(GEE_RELEASE_TARGETS); releases of it are refused" % order)
@@ -1815,10 +1820,11 @@ def release_gate(ctx, job):
     _pr_state(repo, pr, want)
     com = github_api("GET", "/repos/%s/issues/comments/%d" % (repo, cid))
     login = str((com.get("user") or {}).get("login", "")).lower()
-    body = (com.get("body") or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    body = (com.get("body") or "").replace("\r\n", "\n")
     line = freeze_line(order, c["P"], repo, pr, want)
-    # v0.7: the WHOLE comment must be exactly the freeze line (no quoting, code or prose around it can hide or fake it)
-    if login not in authors or not str(com.get("issue_url", "")).endswith("/issues/%d" % pr) or body != line:
+    # v0.7.1: the RAW comment must be exactly the freeze line, optionally followed by one newline (no indentation,
+    # quoting, code or prose around it can hide or fake it)
+    if login not in authors or not str(com.get("issue_url", "")).endswith("/issues/%d" % pr) or body not in (line, line + "\n"):
         raise blocked("FREEZE_COMMENT_INVALID", "comment %s is not a freeze of %s on %s#%d by an allowed account (its "
                       "whole body must be exactly the freeze line)" % (cid, want, repo, pr))
     return order, c, want, "PR %s#%d head %s, freeze comment %d by %s" % (repo, pr, want[:12], cid, login)
@@ -1846,6 +1852,7 @@ def h_release(ctx, job, claim, wd, ex):
             if m.isfile() and not m.name.startswith("/") and ".." not in parts and "" not in parts:
                 files["released/%s/%s" % (order, m.name)] = tar.extractfile(m).read()
     return {"result": {"order": order, "P": c["P"], "E": c["E"], "frozen_head_sha": want, "p_check": True,
+                       "verification": "pending: see verifications/<this id>.json (verified, mismatch or inconclusive)",
                        "freeze_check": gh, "released_to": "released/%s/" % order, "files_count": len(files)},
             "files": files, "regate": (order, c["P"], c["E"], want)}
 
@@ -1856,21 +1863,58 @@ HANDLERS = {"codex_review_request": h_codex_review, "ping": h_ping, "analysis_ta
 
 
 # ---------------------------------------------------------------- run loop
+MISMATCH_CODES = ("HEAD_MOVED", "PR_NOT_OPEN", "FREEZE_COMMENT_INVALID", "FREEZE_SHA_MISMATCH", "COMMITMENT_MISMATCH",
+                  "RELEASE_TARGET_MISMATCH", "STAGED_BYTES_DIFFER")
+
+
 def post_release_check(ctx, job, rid):
-    """After plaintext is public, check once more that the frozen head and the freeze comment are still in place.
-    Publication cannot be undone; a change is recorded loudly as an incident for the observer and the founder."""
+    """After plaintext is public: check the frozen head and freeze comment again, and that the published commit holds
+    exactly the released bytes the receipt lists. Writes verifications/<id>.json with outcome verified | mismatch |
+    inconclusive. A release counts as verified only with a 'verified' record; until then it is pending. Publication
+    cannot be undone, so a mismatch is recorded loudly for the observer and the founder."""
+    diag, outcome = None, "verified"
     try:
         release_gate(ctx, job)
-        return
+        with ctx.lock:
+            rec = read_json(ctx.p("receipts", rid + ".json"))
+            commit = ctx.git("log", "-1", "--format=%H", "--", os.path.relpath(ctx.p("receipts", rid + ".json"), ctx.root),
+                             check=False).stdout.strip()
+            for art in rec.get("artifacts") or []:
+                rel = os.path.relpath(ctx.p(art["path"]), ctx.root)
+                got = subprocess.run(["git", "-C", ctx.root, "show", "%s:%s" % (commit, rel)], capture_output=True,
+                                     env=git_env()).stdout
+                if not commit or sha256_hex(got) != art.get("sha256"):
+                    raise blocked("STAGED_BYTES_DIFFER", "published commit %s does not hold the released bytes of %s"
+                                  % (commit[:12], art.get("path")))
     except JobFinal as e:
         diag = e.diag
+        outcome = "mismatch" if diag.get("code") in MISMATCH_CODES else "inconclusive"
     except Exception as e:
-        diag = {"code": "POST_RELEASE_CHECK_ERROR", "message": type(e).__name__}
-    rec = {"id": rid, "time": ts(now()), "kind": "release_state_changed_after_publication", "diagnostic": diag,
-           "meaning": "the release was published while the gate held, but the head or freeze comment changed during or "
-                      "right after publication; the observer must treat the sealed run of this order as unverified"}
-    ctx.mutate(lambda: (ctx.write_json("incidents/%s.json" % rid, rec), True)[1], "gee: incident %s" % rid)
-    log("INCIDENT: %s release state changed after publication (%s)" % (rid, diag.get("code")))
+        diag, outcome = {"code": "POST_RELEASE_CHECK_ERROR", "message": type(e).__name__}, "inconclusive"
+    rec = {"id": rid, "time": ts(now()), "outcome": outcome, "diagnostic": diag, "engine": ENGINE_VERSION,
+           "meaning": {"verified": "frozen head, freeze comment and published bytes all still match",
+                       "mismatch": "something changed or differs; treat the sealed run of this order as unverified",
+                       "inconclusive": "the check could not be completed; the release stays unverified"}[outcome]}
+    ctx.mutate(lambda: (ctx.write_json("verifications/%s.json" % rid, rec), True)[1], "gee: verification %s %s" % (rid, outcome))
+    if outcome != "verified":
+        log("RELEASE %s: %s (%s)" % (rid, outcome.upper(), (diag or {}).get("code")))
+    return outcome
+
+
+def reconcile_releases(ctx):
+    """Releases published without a verification record (runner died after the push, or an earlier check was
+    inconclusive) are checked again at the start of every run."""
+    st = State(ctx)
+    for rid, rec in sorted(st.receipts.items()):
+        if rec.get("type") != "release_request" or rec.get("status") != "done" or rid not in st.valid:
+            continue
+        try:
+            v = read_json(ctx.p("verifications", rid + ".json"))
+        except (OSError, ValueError):
+            v = {}
+        if v.get("outcome") in ("verified", "mismatch"):
+            continue
+        post_release_check(ctx, st.valid[rid], rid)
 
 
 def process(ctx, ex, job, claim, gate=None):
@@ -1964,6 +2008,10 @@ def process(ctx, ex, job, claim, gate=None):
 def run_engine(queue, worker_id=None, run_id=None, max_parallel=2, executor="auto", max_jobs=None, drain=False, branch=None):
     ctx = Ctx(queue, worker_id, run_id, branch)
     ctx.preflight()
+    try:
+        reconcile_releases(ctx)
+    except Exception as e:   # never block the run; the next run tries again
+        log("release reconciliation skipped: %s" % type(e).__name__)
     ex = resolve_executor(executor)
     if getattr(ex, "name", "") == "stub" and not test_mode():
         raise EngineFault("the stub executor is only allowed in test mode (GEE_TEST_MODE=1)")
