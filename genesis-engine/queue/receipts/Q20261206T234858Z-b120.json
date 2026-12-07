@@ -1,0 +1,35 @@
+{
+  "artifacts": [],
+  "attempt": 1,
+  "attempts_history": [
+    {
+      "attempt": 1,
+      "diagnostic": null,
+      "outcome": "done",
+      "worker_id": "gha-47718450337-1"
+    }
+  ],
+  "claimed_at": "2026-12-06T23:49:09.709Z",
+  "diagnostic": null,
+  "engine": "gee 0.4",
+  "executor": "stub",
+  "executor_version": "stub",
+  "finished_at": "2026-12-06T23:49:11.494Z",
+  "id": "Q20261206T234858Z-b120",
+  "inputs": null,
+  "model": "stub",
+  "needs_founder": null,
+  "queue_wait_s": 11.709,
+  "request_sha256": "6ee5cbc806e5521af71cd148c5bf81297bfc5308ced518396000fbd043483448",
+  "result": {
+    "answer": "[STUB - not an OpenAI answer] PONG da1711afeed368a1",
+    "echo": "da1711afeed368a1"
+  },
+  "run_id": "47718450337",
+  "run_s": 0.001,
+  "started_at": "2026-12-06T23:49:11.493Z",
+  "status": "done",
+  "type": "ping",
+  "usage": null,
+  "worker_id": "gha-47718450337-1"
+}

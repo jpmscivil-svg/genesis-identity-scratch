@@ -1,0 +1,17 @@
+{
+  "E": "b06d446b57f4e0edae135c9b77a9bca0bf43d5fe2f272f3435bc8660bce47242",
+  "P": "bcbe028a7fb3625575ee36cd1b00d729f52b1afbad34036ddc751fc558502484",
+  "bytes": 10272,
+  "calibration": {
+    "bad": "fail",
+    "good": "pass",
+    "tests_count": 3
+  },
+  "cipher": "openssl aes-256-cbc pbkdf2 iter 200000 md sha256",
+  "custody": "sandbox-insecure (mechanics only; key is readable by Claude in this scratch repo)",
+  "nonce": "48f24b6244b56b8c",
+  "order": "WO-SYN1",
+  "request_id": "Q20261206T221105Z-7288",
+  "sealed_at": "2026-12-06T22:11:58.753Z",
+  "sealed_by": "gha-47708540265-1"
+}

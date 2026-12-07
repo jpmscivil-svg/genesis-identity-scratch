@@ -1,0 +1,62 @@
+run_id=47713703842 started=2026-12-06T23:02:21Z
+=== 5. Codex sandbox on this runner, as an unprivileged worker account
+codex-cli 0.174.0
+Run commands within a Codex-provided sandbox
+
+Usage: codex sandbox [OPTIONS] [COMMAND]... [COMMAND]
+
+Commands:
+  uninstall  Remove the legacy Windows sandbox's machine-wide accounts and network rules
+  help       Print this message or the help of the given subcommand(s)
+
+Arguments:
+  [COMMAND]...
+          Full command args to run under the Linux sandbox
+
+Options:
+  -c, --config <key=value>
+          Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`.
+          Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed
+          as TOML. If it fails to parse as TOML, the raw string is used as a literal.
+          
+          Examples: - `-c model="o3"` - `-c 'sandbox_permissions=["disk-full-read-access"]'` - `-c
+          shell_environment_policy.inherit=all`
+
+      --transparent-tcp
+          Route outbound TCP through the managed SOCKS proxy
+
+      --enable <FEATURE>
+          Enable a feature (repeatable). Equivalent to `-c features.<name>=true`
+
+      --sandbox-state-json <JSON>
+          Opaque JSON value from `codex/sandbox-state` to apply directly
+
+--- kernel.apparmor_restrict_unprivileged_userns=1
+--- A: sandbox as worker, default kernel setting
+bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted
+exit=0
+bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted
+exit=0
+bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted
+exit=0
+--- B: after sysctl kernel.apparmor_restrict_unprivileged_userns=0
+kernel.apparmor_restrict_unprivileged_userns = 0
+
+thread 'main' (2) panicked at linux-sandbox/src/linux_run_main.rs:1391:5:
+Failed to execvp linux: Permission denied (os error 13)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+exit=0
+
+thread 'main' (2) panicked at linux-sandbox/src/linux_run_main.rs:1391:5:
+Failed to execvp linux: Permission denied (os error 13)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+exit=0
+hello
+exit=0
+--- C: as runner user, with sysctl
+
+thread 'main' (2) panicked at linux-sandbox/src/linux_run_main.rs:1391:5:
+Failed to execvp linux: No such file or directory (os error 2)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+exit=0
+finished=2026-12-06T23:02:54Z

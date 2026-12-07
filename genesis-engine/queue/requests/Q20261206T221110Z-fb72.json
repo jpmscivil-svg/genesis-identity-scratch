@@ -1,0 +1,1 @@
+{"id":"Q20261206T221110Z-fb72","created_at":"2026-12-06T22:11:11Z","requested_by":"claude:thread Build the Genesis Execution Engine","type":"synthetic_task","work_s":30,"payload":"too-slow","timeout_s":5,"max_attempts":2,"lease_s":60}

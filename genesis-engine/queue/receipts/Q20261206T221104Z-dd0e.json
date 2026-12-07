@@ -1,0 +1,31 @@
+{
+  "artifacts": [],
+  "attempt": 1,
+  "attempts_history": [
+    {
+      "attempt": 1,
+      "diagnostic": null,
+      "outcome": "done",
+      "worker_id": "gha-47708540265-1"
+    }
+  ],
+  "claimed_at": "2026-12-06T22:11:32.172Z",
+  "diagnostic": null,
+  "executor": "none",
+  "finished_at": "2026-12-06T22:11:53.632Z",
+  "id": "Q20261206T221104Z-dd0e",
+  "model": null,
+  "needs_founder": null,
+  "queue_wait_s": 27.172,
+  "result": {
+    "sha256": "b152597cfd7d36c21a1ded28311ccdaa2ba062e3fd4dcf8bda7f293889e0c637",
+    "slept": 20.0
+  },
+  "run_id": "47708540265",
+  "run_s": 20.014,
+  "started_at": "2026-12-06T22:11:33.618Z",
+  "status": "done",
+  "type": "synthetic_task",
+  "usage": null,
+  "worker_id": "gha-47708540265-1"
+}

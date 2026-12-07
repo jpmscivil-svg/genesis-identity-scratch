@@ -1,0 +1,76 @@
+name: genesis-engine
+# Genesis Execution Engine (stub bench, test mode): sweeps the job queue in genesis-engine/queue.
+# Triggered by new requests, a kick file, or a freeze record. Pushes made by the engine use the
+# default token and therefore do NOT retrigger this workflow (intended).
+on:
+  push:
+    branches: [ "claude/project-thread-ghm6u6" ]
+    paths: [ "genesis-engine/queue/requests/**", "genesis-engine/queue/kick/**", "genesis-engine/queue/freezes/**" ]
+env:
+  GEE_BRANCH: ${{ github.head_ref || github.ref_name }}
+permissions: { contents: write, pull-requests: write, issues: write }
+concurrency: { group: genesis-engine, cancel-in-progress: false }
+# NOTE: a run triggered by both push and pull_request for the same commit is harmless: claims prevent duplicates.
+jobs:
+  sweep:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.head_ref || github.ref_name }}
+          fetch-depth: 0
+      - name: Configure git identity
+        run: |
+          git config user.name "genesis-engine[bot]"
+          git config user.email "genesis-engine@users.noreply.github.com"
+      # ---- PLACEHOLDER (intentionally disabled): install the OpenAI Codex CLI -------------------
+      # Enable only once OpenAI credentials exist for this repository. Until then `--executor auto`
+      # selects the stub executor, whose answers are labelled "[STUB - not an OpenAI answer]".
+      # - name: Install Codex CLI
+      #   run: npm install -g @openai/codex
+      # -------------------------------------------------------------------------------------------
+      - name: Run the engine
+        id: engine
+        env:
+          # Sandbox only: this key is a public constant, it proves the mechanics and protects nothing.
+          SEAL_MASTER_KEY: sandbox-insecure-constant-mechanics-only
+          GEE_TEST_MODE: "1"
+          GEE_CUSTODY: "sandbox-insecure (mechanics only; key is readable by Claude in this scratch repo)"
+        run: |
+          python3 genesis-engine/engine/gee.py run --queue genesis-engine/queue --executor auto --max-parallel 2 --drain --branch "$GEE_BRANCH" --worker-id "gha-${{ github.run_id }}-${{ github.run_attempt }}" --run-id "${{ github.run_id }}" --summary-file "$RUNNER_TEMP/summary.json"
+      - name: Post receipt comment on the pull request
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ENGINE_OUTCOME: ${{ steps.engine.outcome }}
+        run: |
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls?head=${GITHUB_REPOSITORY_OWNER}:${GEE_BRANCH}&state=open" --jq '.[0].number // empty' || true)
+          if [ -z "$pr" ]; then echo "No open pull request for this branch; nothing to post."; exit 0; fi
+          # Built from the receipts in git (not from the in-memory summary), so a run that died
+          # part-way still reports the jobs it finished.
+          git fetch -q origin "$GEE_BRANCH" && git reset -q --hard "origin/$GEE_BRANCH" || true
+          python3 - > "$RUNNER_TEMP/comment.md" <<'PY'
+          import glob, json, os
+          run = os.environ.get("GITHUB_RUN_ID")
+          print("genesis-engine receipt")
+          print()
+          n = 0
+          for f in sorted(glob.glob("genesis-engine/queue/receipts/*.json")):
+              try:
+                  j = json.load(open(f))
+              except (OSError, ValueError):
+                  continue
+              if str(j.get("run_id")) != run:
+                  continue
+              n += 1
+              code = (j.get("diagnostic") or {}).get("code")
+              print("- `%s` %s: **%s** (attempt %s, executor %s, %s s)%s" % (
+                  j.get("id"), j.get("type"), j.get("status"), j.get("attempt"), j.get("executor"),
+                  j.get("run_s"), " code `%s`" % code if code else ""))
+          if not n:
+              print("- no job finished in this run")
+          print()
+          print("run id: %s, engine step: %s" % (run, os.environ.get("ENGINE_OUTCOME")))
+          PY
+          gh api "repos/$GITHUB_REPOSITORY/issues/$pr/comments" -F body=@"$RUNNER_TEMP/comment.md" --silent

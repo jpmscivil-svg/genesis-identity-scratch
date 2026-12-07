@@ -1,0 +1,35 @@
+{
+  "artifacts": [],
+  "attempt": 1,
+  "attempts_history": [
+    {
+      "attempt": 1,
+      "diagnostic": null,
+      "outcome": "done",
+      "worker_id": "gha-47718450337-1"
+    }
+  ],
+  "claimed_at": "2026-12-06T23:49:20.101Z",
+  "diagnostic": null,
+  "engine": "gee 0.4",
+  "executor": "none",
+  "executor_version": null,
+  "finished_at": "2026-12-06T23:49:22.689Z",
+  "id": "Q20261206T234900Z-eff6",
+  "inputs": null,
+  "model": null,
+  "needs_founder": null,
+  "queue_wait_s": 20.101,
+  "request_sha256": "f450bb4c81e728cbc92c167d760c28bc09e6fe62a6c3fe50e2c3de70ff3c13e4",
+  "result": {
+    "sha256": "ba2df4903a2c14e86dc3bcca58911b44ac1d2514b7227bf6eb08cfb978f55a1b",
+    "slept": 1.0
+  },
+  "run_id": "47718450337",
+  "run_s": 1.019,
+  "started_at": "2026-12-06T23:49:21.670Z",
+  "status": "done",
+  "type": "synthetic_task",
+  "usage": null,
+  "worker_id": "gha-47718450337-1"
+}

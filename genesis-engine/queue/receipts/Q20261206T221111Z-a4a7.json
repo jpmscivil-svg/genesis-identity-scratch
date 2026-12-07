@@ -1,0 +1,26 @@
+{
+  "artifacts": [],
+  "attempt": 0,
+  "attempts_history": [],
+  "claimed_at": null,
+  "diagnostic": {
+    "code": "UNSUPPORTED_TYPE",
+    "exit_code": null,
+    "log_tail": null,
+    "message": "type is not on the allow-list; not executed"
+  },
+  "executor": "none",
+  "finished_at": "2026-12-06T22:11:32.171Z",
+  "id": "Q20261206T221111Z-a4a7",
+  "model": null,
+  "needs_founder": null,
+  "queue_wait_s": null,
+  "result": null,
+  "run_id": "47708540265",
+  "run_s": null,
+  "started_at": null,
+  "status": "skipped_unsupported_type",
+  "type": "merge_pull_request",
+  "usage": null,
+  "worker_id": "gha-47708540265-1"
+}

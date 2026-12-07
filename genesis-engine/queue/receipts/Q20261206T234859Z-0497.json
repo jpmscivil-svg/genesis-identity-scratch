@@ -1,0 +1,63 @@
+{
+  "artifacts": [
+    {
+      "bytes": 10272,
+      "path": "bundles/WO-SYN4-bundle.enc",
+      "sha256": "889af6bbd996b8e656581ca78fb1185b084e86c1370eb5bd39fdfdb053d3288a"
+    }
+  ],
+  "attempt": 1,
+  "attempts_history": [
+    {
+      "attempt": 1,
+      "diagnostic": null,
+      "outcome": "done",
+      "worker_id": "gha-47718450337-1"
+    }
+  ],
+  "claimed_at": "2026-12-06T23:49:13.634Z",
+  "diagnostic": null,
+  "engine": "gee 0.4",
+  "executor": "stub",
+  "executor_version": "stub",
+  "finished_at": "2026-12-06T23:49:18.033Z",
+  "id": "Q20261206T234859Z-0497",
+  "inputs": [
+    {
+      "bytes": 172,
+      "path": "inputs/WO-SYN1-spec.md",
+      "sha256": "69fbc3c503278ea28cd328b2f9e143ddee90c06bf5c393b75da17a3a5f7d5e35",
+      "sha256_checked_against_request": true
+    }
+  ],
+  "model": "stub",
+  "needs_founder": null,
+  "queue_wait_s": 14.634,
+  "request_sha256": "27b55f91384bdcc12a595d28bef23b6eb8b36930496706b618124bf375800184",
+  "result": {
+    "E": "889af6bbd996b8e656581ca78fb1185b084e86c1370eb5bd39fdfdb053d3288a",
+    "P": "bcbe028a7fb3625575ee36cd1b00d729f52b1afbad34036ddc751fc558502484",
+    "calibration": {
+      "bad": "fail",
+      "bad_errors": 0,
+      "bad_failures": 1,
+      "gate": "well-formedness only; the specification's reference run is what binds",
+      "good": "pass",
+      "tests_count": 3
+    },
+    "nonce": "e056b7fbc17f7cec",
+    "order": "WO-SYN4",
+    "retrieval_check": {
+      "checked_at": "2026-12-06T23:49:18.028Z",
+      "e_check": true,
+      "p_check": true
+    }
+  },
+  "run_id": "47718450337",
+  "run_s": 2.833,
+  "started_at": "2026-12-06T23:49:15.200Z",
+  "status": "done",
+  "type": "seal_request",
+  "usage": null,
+  "worker_id": "gha-47718450337-1"
+}

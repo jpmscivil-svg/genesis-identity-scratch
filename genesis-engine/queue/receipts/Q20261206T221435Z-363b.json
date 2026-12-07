@@ -1,0 +1,52 @@
+{
+  "artifacts": [
+    {
+      "bytes": 75,
+      "path": "released/WO-SYN1/calibration/bad.py",
+      "sha256": "0fd24401107500b8d7e6a6dcf63c39c376dd65c0e32a47dee1deaa9d858df24a"
+    },
+    {
+      "bytes": 53,
+      "path": "released/WO-SYN1/calibration/good.py",
+      "sha256": "d2eeac529fc13c5b56d35ab72b8f24b2fc8e25a5f109c68b04332516b92a9351"
+    },
+    {
+      "bytes": 336,
+      "path": "released/WO-SYN1/tests/test_sealed.py",
+      "sha256": "c76818f76fced59473a00839c71dd3e521314086fd5773683a2fb3bfb09a08f1"
+    }
+  ],
+  "attempt": 1,
+  "attempts_history": [
+    {
+      "attempt": 1,
+      "diagnostic": null,
+      "outcome": "done",
+      "worker_id": "gha-47708882263-1"
+    }
+  ],
+  "claimed_at": "2026-12-06T22:14:45.753Z",
+  "diagnostic": null,
+  "executor": "none",
+  "finished_at": "2026-12-06T22:14:47.377Z",
+  "id": "Q20261206T221435Z-363b",
+  "model": null,
+  "needs_founder": null,
+  "queue_wait_s": 10.753,
+  "result": {
+    "E": "b06d446b57f4e0edae135c9b77a9bca0bf43d5fe2f272f3435bc8660bce47242",
+    "P": "bcbe028a7fb3625575ee36cd1b00d729f52b1afbad34036ddc751fc558502484",
+    "files_count": 3,
+    "frozen_head_sha": "2222222222222222222222222222222222222222",
+    "order": "WO-SYN1",
+    "p_check": true,
+    "released_to": "released/WO-SYN1/"
+  },
+  "run_id": "47708882263",
+  "run_s": 0.123,
+  "started_at": "2026-12-06T22:14:47.254Z",
+  "status": "done",
+  "type": "release_request",
+  "usage": null,
+  "worker_id": "gha-47708882263-1"
+}

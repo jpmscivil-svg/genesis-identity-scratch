@@ -1,0 +1,31 @@
+{
+  "artifacts": [],
+  "attempt": 1,
+  "attempts_history": [
+    {
+      "attempt": 1,
+      "diagnostic": null,
+      "outcome": "done",
+      "worker_id": "gha-47710273356-1"
+    }
+  ],
+  "claimed_at": "2026-12-06T22:28:17.572Z",
+  "diagnostic": null,
+  "executor": "stub",
+  "finished_at": "2026-12-06T22:28:19.109Z",
+  "id": "Q20261206T222804Z-d1b0",
+  "model": "stub",
+  "needs_founder": null,
+  "queue_wait_s": 13.572,
+  "result": {
+    "answer": "[STUB - not an OpenAI answer] PONG ci-drill",
+    "echo": "ci-drill"
+  },
+  "run_id": "47710273356",
+  "run_s": 0.0,
+  "started_at": "2026-12-06T22:28:19.109Z",
+  "status": "done",
+  "type": "ping",
+  "usage": null,
+  "worker_id": "gha-47710273356-1"
+}

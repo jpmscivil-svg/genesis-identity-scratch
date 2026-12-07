@@ -1,0 +1,12 @@
+{
+  "attempt": 1,
+  "diagnostic": {
+    "code": "TEST_HOOK_FAIL",
+    "exit_code": null,
+    "log_tail": null,
+    "message": "test hook: forced failure on attempt 1"
+  },
+  "id": "Q20261206T221108Z-fd82",
+  "outcome": "error",
+  "worker_id": "gha-47708540265-1"
+}

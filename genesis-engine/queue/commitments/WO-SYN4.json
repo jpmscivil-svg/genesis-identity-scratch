@@ -1,0 +1,25 @@
+{
+  "E": "889af6bbd996b8e656581ca78fb1185b084e86c1370eb5bd39fdfdb053d3288a",
+  "P": "bcbe028a7fb3625575ee36cd1b00d729f52b1afbad34036ddc751fc558502484",
+  "bytes": 10272,
+  "calibration": {
+    "bad": "fail",
+    "bad_errors": 0,
+    "bad_failures": 1,
+    "gate": "well-formedness only; the specification's reference run is what binds",
+    "good": "pass",
+    "tests_count": 3
+  },
+  "cipher": "openssl aes-256-cbc pbkdf2 iter 200000 md sha256",
+  "custody": "sandbox-insecure (mechanics only; key is readable by Claude in this scratch repo)",
+  "engine": "gee 0.4",
+  "executor_version": "stub",
+  "model": "stub",
+  "nonce": "e056b7fbc17f7cec",
+  "order": "WO-SYN4",
+  "request_id": "Q20261206T234859Z-0497",
+  "request_sha256": "27b55f91384bdcc12a595d28bef23b6eb8b36930496706b618124bf375800184",
+  "sealed_at": "2026-12-06T23:49:15.408Z",
+  "sealed_by": "gha-47718450337-1",
+  "spec_sha256": "69fbc3c503278ea28cd328b2f9e143ddee90c06bf5c393b75da17a3a5f7d5e35"
+}

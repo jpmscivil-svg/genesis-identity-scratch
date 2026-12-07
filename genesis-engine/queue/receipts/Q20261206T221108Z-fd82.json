@@ -1,0 +1,42 @@
+{
+  "artifacts": [],
+  "attempt": 2,
+  "attempts_history": [
+    {
+      "attempt": 1,
+      "diagnostic": {
+        "code": "TEST_HOOK_FAIL",
+        "exit_code": null,
+        "log_tail": null,
+        "message": "test hook: forced failure on attempt 1"
+      },
+      "outcome": "error",
+      "worker_id": "gha-47708540265-1"
+    },
+    {
+      "attempt": 2,
+      "diagnostic": null,
+      "outcome": "done",
+      "worker_id": "gha-47708540265-1"
+    }
+  ],
+  "claimed_at": "2026-12-06T22:12:15.575Z",
+  "diagnostic": null,
+  "executor": "none",
+  "finished_at": "2026-12-06T22:12:18.243Z",
+  "id": "Q20261206T221108Z-fd82",
+  "model": null,
+  "needs_founder": null,
+  "queue_wait_s": 66.575,
+  "result": {
+    "sha256": "0741f145e38ddeee032ffbf0c80b692513ac2d48d6234ca0082af93d156cbc20",
+    "slept": 1.0
+  },
+  "run_id": "47708540265",
+  "run_s": 1.014,
+  "started_at": "2026-12-06T22:12:17.229Z",
+  "status": "done",
+  "type": "synthetic_task",
+  "usage": null,
+  "worker_id": "gha-47708540265-1"
+}

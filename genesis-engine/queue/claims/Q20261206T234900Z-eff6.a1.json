@@ -1,0 +1,10 @@
+{
+  "attempt": 1,
+  "claimed_at": "2026-12-06T23:49:20.101Z",
+  "engine": "gee 0.4",
+  "id": "Q20261206T234900Z-eff6",
+  "lease_expires_at": "2026-12-07T00:04:20.101Z",
+  "request_sha256": "f450bb4c81e728cbc92c167d760c28bc09e6fe62a6c3fe50e2c3de70ff3c13e4",
+  "run_id": "47718450337",
+  "worker_id": "gha-47718450337-1"
+}

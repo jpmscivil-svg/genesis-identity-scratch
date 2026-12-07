@@ -1,0 +1,37 @@
+{
+  "artifacts": [],
+  "attempt": 2,
+  "attempts_history": [
+    {
+      "attempt": 1,
+      "diagnostic": null,
+      "outcome": "abandoned (lease expired, worker presumed dead)",
+      "worker_id": "gha-47708540265-1"
+    },
+    {
+      "attempt": 2,
+      "diagnostic": null,
+      "outcome": "done",
+      "worker_id": "gha-47708769463-1"
+    }
+  ],
+  "claimed_at": "2026-12-06T22:13:40.603Z",
+  "diagnostic": null,
+  "executor": "none",
+  "finished_at": "2026-12-06T22:13:44.719Z",
+  "id": "Q20261206T221112Z-f7a1",
+  "model": null,
+  "needs_founder": null,
+  "queue_wait_s": 147.603,
+  "result": {
+    "sha256": "5c178416cfae820795d01089328c4dbd4671e40271b5c27d426af7acc3ecdb8f",
+    "slept": 3.0
+  },
+  "run_id": "47708769463",
+  "run_s": 3.018,
+  "started_at": "2026-12-06T22:13:41.701Z",
+  "status": "done",
+  "type": "synthetic_task",
+  "usage": null,
+  "worker_id": "gha-47708769463-1"
+}
