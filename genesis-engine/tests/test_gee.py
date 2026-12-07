@@ -845,7 +845,7 @@ class SealScenariosV06Test(Base):
     CONTENT = "At least 3 sealed scenarios in the public driver's JSON schema covering K1-K2."
 
     def _scen(self, order="C3B-6EB1", content=None, instructions=None, spec_sha=None, n=None, contract=None,
-              src_deps=None, extra_input=False):
+              src_deps=None, extra_input=False, job_deps=None):
         spec_sha = spec_sha or hashlib.sha256(SPEC).hexdigest()
         pack = b"PK-fake-public-pack"
         orig = {"id": "Q20261207T153525Z-6eb1", "type": "seal_request", "content": content or self.CONTENT,
@@ -866,7 +866,8 @@ class SealScenariosV06Test(Base):
                      inputs=ins, instructions=instructions if instructions is not None else (content or self.CONTENT),
                      source_request={"path": "inputs/x/src.json", "sha256": hashlib.sha256(src).hexdigest()},
                      bundle_contract=contract or {"min_files": 3, "required_keys": ["id", "expect"], "id_key": "id"},
-                     max_attempts=1, **({"test_hooks": hooks} if hooks else {}))
+                     max_attempts=1, **({"test_hooks": hooks} if hooks else {}),
+                     **({"depends_on": job_deps} if job_deps is not None else {}))
         rid = self.submit(r, files=files)
         with mock.patch.dict(os.environ, {"SEAL_MASTER_KEY": KEY}):
             self.work(self.clone("sealer-%s-%d" % (order, self.n)))
@@ -910,6 +911,16 @@ class SealScenariosV06Test(Base):
             rec = self.receipt(self._scen(**kw))
             self.assertEqual((rec["status"], rec["diagnostic"]["code"]), ("blocked", "NOT_VERBATIM"), kw)
             self.assertFalse(os.path.exists(os.path.join(self.rq, "commitments", kw["order"] + ".json")))
+
+    def test_depends_on_maps_engine_run_of_review(self):
+        rev = self.req("ping", nonce="r", original_id="Q20261207T153525Z-eec1")
+        other = self.req("ping", nonce="o", original_id="Q20261207T153525Z-ffff")
+        self.submit(rev, other)
+        self.work(self.clone("revs"))
+        rec = self.receipt(self._scen(order="C3B-OTH-6eb1", src_deps=["Q20261207T153525Z-eec1"], job_deps=[other["id"]]))
+        self.assertEqual((rec["status"], rec["diagnostic"]["code"]), ("blocked", "NOT_VERBATIM"))
+        rec = self.receipt(self._scen(src_deps=["Q20261207T153525Z-eec1"], job_deps=[rev["id"]]))
+        self.assertEqual(rec["status"], "done", rec)
 
     def test_never_resealed_after_commitment_removed(self):
         self.assertEqual(self.receipt(self._scen())["status"], "done")

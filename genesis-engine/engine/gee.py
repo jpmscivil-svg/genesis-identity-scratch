@@ -21,7 +21,7 @@ ORDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 CIPHER = "openssl aes-256-cbc pbkdf2 iter 200000 md sha256"
 SCRUBBED_ENV = ("SEAL_MASTER_KEY", "REVIEW_TOKEN", "GEE_PASS", "GH_TOKEN", "GITHUB_TOKEN", "ENGINE_TOKEN", "DOORBELL_TOKEN",
                 "CODEX_AUTH_JSON", "QUEUE_TOKEN")
-ENGINE_VERSION = "gee 0.6.1"
+ENGINE_VERSION = "gee 0.6.2"
 # The worker signs in with the founder's ChatGPT account. Codex then offers that account's connected apps
 # (GitHub incl. review/merge, Gmail, Drive, ...) and other agentic surfaces. None of that may reach a worker:
 # every one is switched off on each call, and a run whose log shows any app/MCP tool call is discarded.
@@ -972,8 +972,10 @@ def verbatim_binding(ctx, job, spec, inputs):
     sid = str(orig.get("id", ""))
     if not re.fullmatch(r"Q\d{8}T\d{6}Z-[0-9a-f]{4}", sid) or not str(job.get("order", "")).lower().endswith("-" + sid[-4:]):
         raise blocked("NOT_VERBATIM", "order must end with '-<last 4 characters of the source request id>'")
-    if job.get("depends_on") != orig.get("depends_on"):
-        raise blocked("NOT_VERBATIM", "depends_on must equal the source request's depends_on (its review)")
+    jd, od = job.get("depends_on") or [], orig.get("depends_on") or []
+    if len(jd) != len(od) or not all(j == o or dep_original_id(ctx, j) == o for j, o in zip(jd, od)):
+        raise blocked("NOT_VERBATIM", "depends_on must equal the source request's depends_on (its review), or name the "
+                                      "engine runs of those reviews (their requests' original_id), in the same order")
     return {"source_request_id": str(orig.get("id"))[:100], "source_request_sha256": src["sha256"].lower(),
             "spec_sha256": str(orig["spec"]["sha256"]).lower(),
             "public_pack_sha256": str((orig.get("public_pack") or {}).get("sha256") or "").lower() or None}
@@ -1566,6 +1568,19 @@ def seals_enabled():
     """Seal creation is a founder decision: only the founder's workflow can switch it on (GEE_SEALS=on)."""
     return test_mode() or os.environ.get("GEE_SEALS") == "on"
 
+
+def dep_original_id(ctx, rid):
+    """original_id of an engine request (the Drive id it was run for), or None."""
+    if not isinstance(rid, str) or not ID_RE.match(rid):
+        return None
+    path = ctx.p("requests", rid + ".json")
+    try:
+        with ctx.lock:
+            req = read_json(path)
+    except (OSError, ValueError):
+        return None
+    oid = req.get("original_id") if isinstance(req, dict) else None
+    return oid if isinstance(oid, str) and ID_RE.match(oid) else None
 
 def h_seal(ctx, job, claim, wd, ex):
     if not seals_enabled():
