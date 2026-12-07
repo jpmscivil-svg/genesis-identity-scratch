@@ -21,7 +21,7 @@ ORDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 CIPHER = "openssl aes-256-cbc pbkdf2 iter 200000 md sha256"
 SCRUBBED_ENV = ("SEAL_MASTER_KEY", "REVIEW_TOKEN", "GEE_PASS", "GH_TOKEN", "GITHUB_TOKEN", "ENGINE_TOKEN", "DOORBELL_TOKEN",
                 "CODEX_AUTH_JSON", "QUEUE_TOKEN")
-ENGINE_VERSION = "gee 0.5"
+ENGINE_VERSION = "gee 0.5.1"
 # The worker signs in with the founder's ChatGPT account. Codex then offers that account's connected apps
 # (GitHub incl. review/merge, Gmail, Drive, ...) and other agentic surfaces. None of that may reach a worker:
 # every one is switched off on each call, and a run whose log shows any app/MCP tool call is discarded.
@@ -221,6 +221,8 @@ def wall_problem(user):
         return "account %s is root-equivalent" % user
     if pw.pw_uid == os.getuid():
         return "account %s is the engine's own account" % user
+    if worker_user() and worker_user() == calib_user():
+        return "the worker and calibration walls are the same account"
     others = [u for u in (worker_user(), calib_user()) if u and u != user]
     for o in others:
         try:
@@ -243,7 +245,10 @@ def require_wall(user, what):
 
 
 def _sudo(*cmd):
-    return subprocess.run(["sudo", "-n", *cmd], capture_output=True, env=git_env(), check=False, timeout=120)
+    try:
+        return subprocess.run(["sudo", "-n", *cmd], capture_output=True, env=git_env(), check=False, timeout=60)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, b"", b"timeout")
 
 
 def _sudo_ok(what, *cmd):
@@ -272,27 +277,30 @@ def kill_user(user):
     """Kill every process of a wall account and verify that none is left (bounded). Raises if any survives."""
     if not user:
         return
-    for _ in range(40):
+    end = time.monotonic() + 30
+    while time.monotonic() < end:
         _sudo("pkill", "-KILL", "-u", user)
         r = _sudo("pgrep", "-u", user)
-        if r.returncode == 1:   # 1 = no process matched
+        if r.returncode == 1:   # 1 = no process matched (0 = some left, other = pgrep failed: not "empty")
             return
         time.sleep(0.25)
-    raise JobFinal("blocked", "WORKER_TEARDOWN_FAILED", "processes of %s survived 10 s of kill attempts; the engine "
+    raise JobFinal("blocked", "WORKER_TEARDOWN_FAILED", "processes of %s survived 30 s of kill attempts; the engine "
                    "reads nothing from it and stops" % user, halt=True)
 
 
 _WORK_ROOT = []
+_WORK_LOCK = threading.Lock()
 
 
 def work_root():
     """Engine-owned parent (0711) for every work folder: a wall account can enter its own folder but cannot rename,
     delete or replace the folder entry, which it could do in a shared sticky /tmp once it owns the entry."""
-    if not _WORK_ROOT:
-        d = tempfile.mkdtemp(prefix="gee-run-")
-        os.chmod(d, 0o711)
-        _WORK_ROOT.append(d)
-    return _WORK_ROOT[0]
+    with _WORK_LOCK:
+        if not _WORK_ROOT:
+            d = tempfile.mkdtemp(prefix="gee-run-")
+            os.chmod(d, 0o711)
+            _WORK_ROOT.append(d)
+        return _WORK_ROOT[0]
 
 
 def work_dir(prefix):
@@ -322,6 +330,9 @@ class WaveGate:
                         take_back(d)
                 except JobFinal as e:
                     self.error = e
+                except Exception as e:   # never strand the other jobs of the wave
+                    self.error = JobFinal("blocked", "WORKER_TEARDOWN_FAILED", "teardown raised %s" % type(e).__name__,
+                                          halt=True)
                 self.done = True
                 self.cv.notify_all()
             while not self.done:
@@ -751,11 +762,14 @@ def claim_wave(ctx, limit, uses_codex=False):
                     break
                 continue
             picks.append((req, n))
+        # Codex jobs of one wave wait for each other at the WaveGate, so each gets the wave's longest lease
+        wave_lease = max([lease_seconds(r) for r, _ in picks if r["type"] in EXECUTOR_TYPES] or [0])
         for req, n in picks:
             t = now()
+            lease = max(lease_seconds(req), wave_lease) if req["type"] in EXECUTOR_TYPES and not test_mode() else lease_seconds(req)
             claim = {"id": req["id"], "attempt": n, "worker_id": ctx.worker_id, "run_id": ctx.run_id,
                      "request_sha256": request_digest(req), "engine": ENGINE_VERSION,
-                     "claimed_at": ts(t), "lease_expires_at": ts(t + dt.timedelta(seconds=lease_seconds(req)))}
+                     "claimed_at": ts(t), "lease_expires_at": ts(t + dt.timedelta(seconds=lease))}
             ctx.write_json("claims/%s.a%d.json" % (req["id"], n), claim)
             claimed.append((req, claim))
         write_inbox(ctx)
@@ -1163,7 +1177,8 @@ def answer_job(ctx, job, wd, ex, inputs, name):
     seen = copy_inputs(ctx, wd, inputs)
     r = ex.run(job, wd, job.get("timeout_s", 600))
     answer = r["answer"] if isinstance(r["answer"], str) else json.dumps(r["answer"], indent=2)
-    if inputs and len(answer) < 1500 and NO_ACCESS.search(answer):
+    flagged = bool(inputs and NO_ACCESS.search(answer))
+    if flagged and len(answer) < 1500:
         # The worker answered, but says it could not read its inputs: a non-answer must never pass as "done".
         raise JobFinal("failed", "WORKER_COULD_NOT_READ_INPUTS",
                        "the worker reported it could not read its inputs: %s" % redact(answer[:300]))
@@ -1173,7 +1188,7 @@ def answer_job(ctx, job, wd, ex, inputs, name):
             name = "answer.json"
         except ValueError:
             pass
-    return {"result": {"answer": answer[:4000], "truncated": len(answer) > 4000,
+    return {"result": {"answer": answer[:4000], "truncated": len(answer) > 4000, "mentions_missing_inputs": flagged,
                        "web_search_calls": r.get("web_search_calls") if job["type"] == "research_request" else None, "full_answer": "artifacts/%s/%s" % (job["id"], name)},
             "files": {"artifacts/%s/%s" % (job["id"], name): (answer + "\n").encode()},
             "usage": r.get("usage"), "model": r.get("model"), "executor_version": r.get("executor_version"), "inputs": seen}
@@ -1318,6 +1333,10 @@ def h_seal(ctx, job, claim, wd, ex):
     cpath, bpath = ctx.p("commitments", order + ".json"), ctx.p("bundles", order + "-bundle.enc")
     with ctx.lock:
         commitment = read_json(cpath) if os.path.exists(cpath) else None
+    if commitment and not (isinstance(commitment.get("commit_mac"), str)
+                           and hmac.compare_digest(commitment["commit_mac"], commit_mac(key, commitment))):
+        raise blocked("COMMITMENT_NOT_AUTHENTIC", "commitments/%s.json was not written by this engine's sealing step "
+                      "(or was edited); it is never resumed or signed" % order)
     if commitment and (commitment.get("request_id") != job["id"] or commitment.get("request_sha256") != digest):
         raise blocked("ALREADY_SEALED", "order %s already has a commitment from another request (or another version "
                                         "of this request); it is never re-sealed" % order)
@@ -1344,6 +1363,9 @@ def h_seal(ctx, job, claim, wd, ex):
                       "request_sha256": digest, "spec_sha256": str(spec.get("sha256")).lower(), "engine": ENGINE_VERSION,
                       "executor_version": r.get("executor_version"), "model": r.get("model"),
                       "custody": os.environ.get("GEE_CUSTODY", "unspecified"), "calibration": calibration}
+        # written only by the transaction that actually ran Codex, layout checks and calibration; a resume (or a
+        # relabelled commitment) must carry it, and nobody without the sealing key can make it
+        commitment["commit_mac"] = commit_mac(key, commitment)
 
         def fn():
             if not fenced(ctx, State(ctx), claim):
@@ -1374,6 +1396,12 @@ def h_seal(ctx, job, claim, wd, ex):
     return out
 
 
+def commit_mac(key, c):
+    msg = "gee-commit-v1|" + "|".join(str(c.get(k)) for k in ("order", "request_id", "request_sha256", "spec_sha256",
+                                                               "P", "E", "nonce", "engine"))
+    return hmac.new(hashlib.sha256(("gee-commit-mac|" + key).encode()).digest(), msg.encode(), hashlib.sha256).hexdigest()
+
+
 def seal_mac(key, order, request_id, request_sha256, P, E):
     """Proof that THIS engine (holder of the founder-only sealing key) sealed and retrieval-checked the bundle.
     Anyone who can write the queue can write a receipt, but nobody without the key can produce this value."""
@@ -1384,6 +1412,19 @@ def seal_mac(key, order, request_id, request_sha256, P, E):
 def freeze_line(order, P, repo, pr, head):
     """The exact line a founder freeze comment must contain: it binds the authorisation to this one release."""
     return "GENESIS FREEZE order=%s commitment=%s repo=%s pr=%d head=%s" % (order, P, repo, pr, head)
+
+
+def plain_lines(body):
+    """Body lines outside ``` / ~~~ code fences and not quoted (> ...): a quoted or pasted example is not a freeze."""
+    out, fence = [], False
+    for l in body.splitlines():
+        t = l.strip()
+        if t.startswith("```") or t.startswith("~~~"):
+            fence = not fence
+            continue
+        if not fence and not t.startswith(">"):
+            out.append(t)
+    return out
 
 
 def freeze_authors():
@@ -1423,6 +1464,8 @@ def release_gate(ctx, job):
         raise blocked("SEAL_KEY_MISSING", "SEAL_MASTER_KEY is not set for this worker")
     sr = seal.get("result") or {}
     want_mac = seal_mac(key, order, str(c.get("request_id")), str(c.get("request_sha256")), str(c.get("P")), str(c.get("E")))
+    if not (isinstance(c.get("commit_mac"), str) and hmac.compare_digest(c["commit_mac"], commit_mac(key, c))):
+        raise blocked("SEAL_RECEIPT_NOT_AUTHENTIC", "commitment of %s was not written by this engine's sealing step" % order)
     if not key or not isinstance(sr.get("engine_mac"), str) or not hmac.compare_digest(sr["engine_mac"], want_mac) \
             or sr.get("P") != c.get("P") or sr.get("E") != c.get("E"):
         raise blocked("SEAL_RECEIPT_NOT_AUTHENTIC", "the seal receipt of %s does not carry this engine's proof for this "
@@ -1442,7 +1485,7 @@ def release_gate(ctx, job):
     body = com.get("body") or ""
     line = freeze_line(order, c["P"], repo, pr, want)
     if login not in authors or not str(com.get("issue_url", "")).endswith("/issues/%d" % pr) \
-            or line not in [l.strip() for l in body.splitlines()]:
+            or line not in plain_lines(body):
         raise blocked("FREEZE_COMMENT_INVALID", "comment %s is not a freeze of %s on %s#%d by an allowed account" % (cid, want, repo, pr))
     return order, c, want, "PR %s#%d head %s, freeze comment %d by %s" % (repo, pr, want[:12], cid, login)
 
@@ -1485,8 +1528,9 @@ def process(ctx, ex, job, claim, gate=None):
     _wave.gate = gate if typ in EXECUTOR_TYPES else None
     _wave.arrived = False
     started, out, status, diag, final = now(), {}, "done", None, True
-    wd = work_dir("gee-job-")
+    wd = None
     try:
+        wd = work_dir("gee-job-")
         if test_mode() and n in (job.get("test_hooks") or {}).get("fail_on_attempts", []):
             raise ExecError("TEST_HOOK_FAIL", "test hook: forced failure on attempt %d" % n)
         out = HANDLERS[typ](ctx, job, claim, wd, ex)
@@ -1506,7 +1550,8 @@ def process(ctx, ex, job, claim, gate=None):
         if gate and not getattr(_wave, "arrived", False):
             _wave.arrived = True
             gate.arrive(None)
-        remove_tree(wd)
+        if wd:
+            remove_tree(wd)
     finished = now()
     run_s = round((finished - started).total_seconds(), 3)
     ex_name = getattr(ex, "name", "custom") if typ in EXECUTOR_TYPES else "none"

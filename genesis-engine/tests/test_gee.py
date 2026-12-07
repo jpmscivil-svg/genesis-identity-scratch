@@ -776,3 +776,41 @@ class HardeningV05Test(unittest.TestCase):
     def test_raw_tool_marker(self):
         self.assertEqual(gee.forbidden_tool_events('not json "server": "codex_apps"'), 1)
         self.assertEqual(gee.forbidden_tool_events('{"item":{"type":"agent_message","text":"\\"server\\": \\"codex_apps\\""}}'), 0)
+
+
+class HardeningV051Test(unittest.TestCase):
+    def test_commit_mac_detects_relabel(self):
+        c = {"order": "WO-X", "request_id": "Q1", "request_sha256": "d", "spec_sha256": "s", "P": "p", "E": "e",
+             "nonce": "n", "engine": "gee"}
+        m = gee.commit_mac("k", c)
+        self.assertEqual(m, gee.commit_mac("k", dict(c)))
+        self.assertNotEqual(m, gee.commit_mac("k", dict(c, request_id="Q2")))
+        self.assertNotEqual(m, gee.commit_mac("k", dict(c, request_sha256="d2")))
+
+    def test_freeze_line_not_in_code_or_quote(self):
+        line = gee.freeze_line("WO-X", "p" * 64, "o/r", 5, "a" * 40)
+        self.assertIn(line, gee.plain_lines("ok\n" + line + "\n"))
+        self.assertNotIn(line, gee.plain_lines("```\n" + line + "\n```"))
+        self.assertNotIn(line, gee.plain_lines("> " + line))
+
+    def test_wave_gate_unexpected_exception_releases_peers(self):
+        def boom(u):
+            raise OSError("sudo vanished")
+        with mock.patch.object(gee, "kill_user", boom):
+            g = gee.WaveGate(2, "w")
+            errs = []
+            t = threading.Thread(target=lambda: errs.append(self._arrive(g, "a")))
+            t.start()
+            time.sleep(0.1)
+            g.arrive(None)   # the job that never reached Codex
+            t.join(5)
+        self.assertFalse(t.is_alive(), "peer is not stranded")
+        self.assertEqual(errs, ["WORKER_TEARDOWN_FAILED"])
+
+    @staticmethod
+    def _arrive(g, p):
+        try:
+            g.arrive(p)
+            return None
+        except gee.JobFinal as e:
+            return e.diag["code"]
