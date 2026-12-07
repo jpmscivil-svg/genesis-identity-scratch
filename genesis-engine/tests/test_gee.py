@@ -466,6 +466,60 @@ class SealTests(Base):
         release("blocked", "CIPHERTEXT_HASH_MISMATCH")
 
 
+    def test_10_release_v07_founder_target_and_exact_freeze(self):
+        self.seal("WO-R7")
+        w = self.clone("w7")
+        c = gee.read_json(os.path.join(self.pull(), "commitments", "WO-R7.json"))
+        head, repo, pr, cid = "c" * 40, "o/r", 5, 77
+        self.submit(files={"freezes/WO-R7.json": json.dumps({"order": "WO-R7", "head_sha": head}).encode()})
+        line = gee.freeze_line("WO-R7", c["P"], repo, pr, head)
+        state = {"pull_calls": 0, "move_after": None, "body": line, "login": "observer-bot"}
+
+        def api(method, path, *a, **k):
+            if path == "/repos/o/r/pulls/5":
+                state["pull_calls"] += 1
+                moved = state["move_after"] is not None and state["pull_calls"] > state["move_after"]
+                return {"state": "open", "merged": False, "head": {"sha": "d" * 40 if moved else head}}
+            if path == "/repos/o/r/issues/comments/77":
+                return {"user": {"login": state["login"]}, "issue_url": "https://api.github.com/repos/o/r/issues/5",
+                        "body": state["body"]}
+            raise AssertionError(path)
+
+        base = {"SEAL_MASTER_KEY": KEY, "GEE_REVIEW_REPOS": "o/r", "GEE_FREEZE_AUTHORS": "observer-bot",
+                "GEE_RELEASE_TARGETS": "WO-R7=o/r#5"}
+
+        def release(code, env=None, fc=None):
+            f = {"head_sha": head, "repo": repo, "pr": pr, "freeze_comment_id": cid}
+            f.update(fc or {})
+            rid = self.submit(self.req("release_request", order="WO-R7", commitment_sha256=c["P"], frozen_candidate=f))
+            e = dict(base, **(env or {}))
+            with mock.patch.dict(os.environ, e), mock.patch.object(gee, "github_api", api):
+                self.work(w)
+            r = self.receipt(rid)
+            self.assertEqual((r["diagnostic"] or {}).get("code"), code, r)
+            return rid, r
+
+        release("NO_FREEZE_AUTHORS", env={"GEE_FREEZE_AUTHORS": ""})
+        release("NO_RELEASE_TARGET", env={"GEE_RELEASE_TARGETS": ""})
+        release("NO_RELEASE_TARGET", env={"GEE_RELEASE_TARGETS": "WO-R7=o/r#5,bad entry"})
+        release("RELEASE_TARGET_MISMATCH", env={"GEE_RELEASE_TARGETS": "WO-R7=o/r#6"})
+        state["body"] = "Frozen.\n" + line
+        release("FREEZE_COMMENT_INVALID")
+        state["body"] = "```\n" + line + "\n```"
+        release("FREEZE_COMMENT_INVALID")
+        state["body"], state["login"] = line, "someone-else"
+        release("FREEZE_COMMENT_INVALID")
+        state["login"], state["move_after"] = "observer-bot", 0
+        release("HEAD_MOVED")
+        self.assertFalse(os.path.exists(os.path.join(self.pull(), "released", "WO-R7")))
+        state["pull_calls"], state["move_after"] = 0, 2     # gate + in-transaction re-gate pass, head moves right after
+        rid, r = release(None)
+        self.assertEqual(r["status"], "done")
+        inc = os.path.join(self.pull(), "incidents", rid + ".json")
+        self.assertTrue(os.path.exists(inc), "a head change right after publication is recorded as an incident")
+        self.assertEqual(gee.read_json(inc)["diagnostic"]["code"], "HEAD_MOVED")
+
+
 class CodexTests(Base):
     def setUp(self):
         super().setUp()

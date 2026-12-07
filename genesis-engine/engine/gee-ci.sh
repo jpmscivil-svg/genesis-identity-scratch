@@ -205,6 +205,7 @@ printf '[http "https://github.com/"]\n\textraheader = AUTHORIZATION: basic %s\n'
 git -C "$work/q" config user.name "genesis-engine[bot]"; git -C "$work/q" config user.email "genesis-engine@users.noreply.github.com"
 export GEE_WORKER_USER="$W" GEE_CALIB_USER="$C" GEE_WORKER_CODEX_HOME="$WH" GEE_WORKER_PATH="$WPATH" GEE_CODEX_BIN="$CODEX"
 export GEE_FREEZE_AUTHORS="${GEE_FREEZE_AUTHORS:-}"   # set in the founder's workflow; empty = releases refused
+export GEE_RELEASE_TARGETS="${GEE_RELEASE_TARGETS:-}" # founder-pinned ORDER=owner/repo#pr list; empty = releases refused
 export GEE_REVIEW_REPOS="${GEE_REVIEW_REPOS:-}"
 export GEE_SEALS="${GEE_SEALS:-off}"                 # founder switch: seal creation only when the workflow says on
 export GEE_SHARED_WORKER="${GEE_SHARED_WORKER:-}"   # empty = one Codex job at a time (no shared worker account)

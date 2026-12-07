@@ -21,7 +21,7 @@ ORDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 CIPHER = "openssl aes-256-cbc pbkdf2 iter 200000 md sha256"
 SCRUBBED_ENV = ("SEAL_MASTER_KEY", "REVIEW_TOKEN", "GEE_PASS", "GH_TOKEN", "GITHUB_TOKEN", "ENGINE_TOKEN", "DOORBELL_TOKEN",
                 "CODEX_AUTH_JSON", "QUEUE_TOKEN")
-ENGINE_VERSION = "gee 0.6.2"
+ENGINE_VERSION = "gee 0.7"
 # The worker signs in with the founder's ChatGPT account. Codex then offers that account's connected apps
 # (GitHub incl. review/merge, Gmail, Drive, ...) and other agentic surfaces. None of that may reach a worker:
 # every one is switched off on each call, and a run whose log shows any app/MCP tool call is discarded.
@@ -1743,6 +1743,21 @@ def freeze_authors():
     return [l.strip().lower() for l in os.environ.get("GEE_FREEZE_AUTHORS", "").split(",") if l.strip()]
 
 
+RELEASE_TARGET_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]{0,80})=([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]{0,6})$")
+
+
+def release_targets():
+    """Founder-pinned mapping order -> (repo, pr) from GEE_RELEASE_TARGETS ("ORDER=owner/repo#pr,..."). A malformed
+    entry disables every release (fail closed)."""
+    out = {}
+    for part in [x.strip() for x in os.environ.get("GEE_RELEASE_TARGETS", "").split(",") if x.strip()]:
+        m = RELEASE_TARGET_RE.match(part)
+        if not m:
+            return {}
+        out[m.group(1).lower()] = (m.group(2).lower(), int(m.group(3)))
+    return out
+
+
 def release_gate(ctx, job):
     """Everything a release must satisfy, read fresh each time it is called (also inside the publish step).
     Returns (order, commitment, frozen head) or raises blocked(...)."""
@@ -1791,14 +1806,21 @@ def release_gate(ctx, job):
     authors = freeze_authors()
     if not authors:
         raise blocked("NO_FREEZE_AUTHORS", "GEE_FREEZE_AUTHORS is not configured; releases are refused")
+    target = release_targets().get(order.lower())
+    if target is None:
+        raise blocked("NO_RELEASE_TARGET", "the founder's workflow names no release target for order %s "
+                      "(GEE_RELEASE_TARGETS); releases of it are refused" % order)
+    if (repo.lower(), pr) != target:
+        raise blocked("RELEASE_TARGET_MISMATCH", "order %s may only be released for %s#%d" % (order, target[0], target[1]))
     _pr_state(repo, pr, want)
     com = github_api("GET", "/repos/%s/issues/comments/%d" % (repo, cid))
     login = str((com.get("user") or {}).get("login", "")).lower()
-    body = com.get("body") or ""
+    body = (com.get("body") or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     line = freeze_line(order, c["P"], repo, pr, want)
-    if login not in authors or not str(com.get("issue_url", "")).endswith("/issues/%d" % pr) \
-            or line not in plain_lines(body):
-        raise blocked("FREEZE_COMMENT_INVALID", "comment %s is not a freeze of %s on %s#%d by an allowed account" % (cid, want, repo, pr))
+    # v0.7: the WHOLE comment must be exactly the freeze line (no quoting, code or prose around it can hide or fake it)
+    if login not in authors or not str(com.get("issue_url", "")).endswith("/issues/%d" % pr) or body != line:
+        raise blocked("FREEZE_COMMENT_INVALID", "comment %s is not a freeze of %s on %s#%d by an allowed account (its "
+                      "whole body must be exactly the freeze line)" % (cid, want, repo, pr))
     return order, c, want, "PR %s#%d head %s, freeze comment %d by %s" % (repo, pr, want[:12], cid, login)
 
 
@@ -1834,6 +1856,23 @@ HANDLERS = {"codex_review_request": h_codex_review, "ping": h_ping, "analysis_ta
 
 
 # ---------------------------------------------------------------- run loop
+def post_release_check(ctx, job, rid):
+    """After plaintext is public, check once more that the frozen head and the freeze comment are still in place.
+    Publication cannot be undone; a change is recorded loudly as an incident for the observer and the founder."""
+    try:
+        release_gate(ctx, job)
+        return
+    except JobFinal as e:
+        diag = e.diag
+    except Exception as e:
+        diag = {"code": "POST_RELEASE_CHECK_ERROR", "message": type(e).__name__}
+    rec = {"id": rid, "time": ts(now()), "kind": "release_state_changed_after_publication", "diagnostic": diag,
+           "meaning": "the release was published while the gate held, but the head or freeze comment changed during or "
+                      "right after publication; the observer must treat the sealed run of this order as unverified"}
+    ctx.mutate(lambda: (ctx.write_json("incidents/%s.json" % rid, rec), True)[1], "gee: incident %s" % rid)
+    log("INCIDENT: %s release state changed after publication (%s)" % (rid, diag.get("code")))
+
+
 def process(ctx, ex, job, claim, gate=None):
     """Execute one claimed job in a fresh temp workdir and publish its outcome (fenced)."""
     rid, n, typ = job["id"], claim["attempt"], job["type"]
@@ -1913,6 +1952,8 @@ def process(ctx, ex, job, claim, gate=None):
 
     if not ctx.mutate(fn, "gee: %s %s a%d %s" % ("receipt" if final else "attempt", rid, n, status)):
         log("%s attempt %d superseded; result discarded (receipts are write-once)" % (rid, n))
+    elif out.get("regate") and out.get("_published_status") == "done":
+        post_release_check(ctx, job, rid)
         entry.update(status="superseded", code=None)
     elif out.get("_published_status") and out["_published_status"] != status:
         entry.update(status=out["_published_status"])
