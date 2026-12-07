@@ -814,3 +814,27 @@ class HardeningV051Test(unittest.TestCase):
             return None
         except gee.JobFinal as e:
             return e.diag["code"]
+
+
+class HardeningV052Test(unittest.TestCase):
+    def test_seals_need_founder_switch(self):
+        with mock.patch.dict(os.environ, {"GEE_TEST_MODE": "0"}, clear=False):
+            os.environ.pop("GEE_SEALS", None)
+            self.assertFalse(gee.seals_enabled())
+            os.environ["GEE_SEALS"] = "on"
+            self.assertTrue(gee.seals_enabled())
+            os.environ.pop("GEE_SEALS", None)
+
+    def test_long_input_list_is_capped_in_prompt(self):
+        j = {"type": "document_review_request", "documents": [{"path": "x/%05d" % i} for i in range(5000)], "ask": "a"}
+        p = gee.codex_prompt(j)
+        self.assertLess(len(p), 20000)
+        self.assertIn("4850 more files", p)
+
+    def test_gate_error_visible_to_pathless_arrivals(self):
+        def boom(u):
+            raise gee.JobFinal("blocked", "WORKER_TEARDOWN_FAILED", "x", halt=True)
+        with mock.patch.object(gee, "kill_user", boom):
+            g = gee.WaveGate(1, "w")
+            g.arrive(None)
+        self.assertIsNotNone(g.error)

@@ -108,7 +108,9 @@ j = json.loads(data)
 if not isinstance(j, dict) or not isinstance(j.get("tokens"), dict) or j.get("OPENAI_API_KEY"):
     sys.exit("not a ChatGPT-plan sign-in file")
 acct = j["tokens"].get("account_id")
-if not isinstance(acct, str) or not acct or (want_acct and acct != want_acct):
+import re
+if not isinstance(acct, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{6,200}", acct) or \
+        (want_acct != "BOOTSTRAP-FIRST-SIGN-IN" and acct != want_acct):
     sys.exit("sign-in file is for a different or unknown account")   # never promote someone else's sign-in
 sys.stdout.buffer.write(data)
 PY
@@ -119,7 +121,7 @@ put_secret() { # name repo  (value on stdin)
   ghx secret set "$1" -R "$2" >/dev/null || fail "could not store secret $1 in $2 (does ENGINE_TOKEN have 'Secrets: read and write' on it?)"; say "secret $1 stored in $2"; }
 restore_auth() {
   [ -n "$S_AUTH" ] || return 1
-  ACCT="$(printf '%s' "$S_AUTH" | clean python3 -I -c 'import json,sys; print(json.load(sys.stdin)["tokens"]["account_id"])' 2>/dev/null)" \
+  ACCT="$(printf '%s' "$S_AUTH" | clean python3 -I -c 'import json,re,sys; a=json.load(sys.stdin)["tokens"]["account_id"]; assert isinstance(a,str) and re.fullmatch(r"[A-Za-z0-9_.:-]{6,200}",a); print(a)' 2>/dev/null)" \
     || { ACCT="no-account-id-in-stored-sign-in"; say "WARNING: stored sign-in has no account id; refreshed sign-ins will NOT be written back"; }
   printf '%s' "$S_AUTH" | sudo -u "$W" -H tee "$WH/auth.json" >/dev/null
   sudo chmod 600 "$WH/auth.json"; }
@@ -130,8 +132,10 @@ save_auth_if_changed() { # $1 = sha before
 smoke() {
   local d out lg le; d="$(sudo -u "$W" -H mktemp -d)"; out="$d/last.txt"; lg="$(mktemp)"; le="$(mktemp)"
   if (wcodex timeout --signal=KILL 180 "$CODEX" $DFLAGS exec --json --skip-git-repo-check --ephemeral --sandbox read-only -C "$d" -o "$out" -- "Reply with exactly: PONG smoke" </dev/null >"$lg" 2>"$le"); then
-    say "SMOKE TEST: OpenAI answered: $(wcodex timeout 10 head -c 60 "$out" 2>/dev/null | tr -d '\n')"
-    say "usage events: $(grep -c '"turn.completed"' $lg || true)"
+    local ans; ans="$(wcodex timeout 10 head -c 60 "$out" 2>/dev/null | tr -d '\n' || true)"
+    case "$ans" in *"PONG smoke"*) ;; *) say "SMOKE TEST FAILED: answer was '$ans'"; quiesce; sudo rm -rf "$d"; return 1;; esac
+    grep -q '"turn.completed"' "$lg" || { say "SMOKE TEST FAILED: no completed turn"; quiesce; sudo rm -rf "$d"; return 1; }
+    say "SMOKE TEST: OpenAI answered: $ans"
   else
     say "SMOKE TEST FAILED. Last error lines (no secrets):"; grep -h '"error"' $lg | tail -2 | cut -c1-300 || true; tail -2 $le | cut -c1-300 || true
     quiesce; sudo rm -rf "$d"; return 1
@@ -145,8 +149,10 @@ if [ "$MODE" = "setup" ]; then
     say "No Codex sign-in stored yet. Starting sign-in by code."
     say ">>> Below, the Codex tool prints a web address and a one-time code. Open the address on your phone, sign in to ChatGPT, enter the code. This job waits up to 15 minutes. <<<"
     wcodex timeout "${GEE_LOGIN_TIMEOUT:-900}" "$CODEX" login --device-auth </dev/null || fail "sign-in by code did not complete (not approved in time, or device-code sign-in is switched off for this ChatGPT account)."
-    quiesce; data="$(read_auth)" || fail "sign-in finished but the credential file is missing, or is an API-key (billed) sign-in; nothing saved."
+    quiesce; data="$(read_auth BOOTSTRAP-FIRST-SIGN-IN)" || fail "sign-in finished but the credential file is missing, or is an API-key (billed) sign-in; nothing saved."
     printf '%s' "$data" | grep -q '"refresh_token"' || say "WARNING: the sign-in file has no refresh token; it may stop working after some days"
+    ACCT="$(printf '%s' "$data" | clean python3 -I -c 'import json,re,sys; a=json.load(sys.stdin)["tokens"]["account_id"]; assert isinstance(a,str) and re.fullmatch(r"[A-Za-z0-9_.:-]{6,200}",a); print(a)' 2>/dev/null)" \
+      || fail "the new sign-in has no valid account id; nothing saved"
     printf '%s' "$data" | put_secret CODEX_AUTH_JSON "$ENGINE_REPO"; before="$(auth_sha)"
   fi
   if [ -z "$S_SEAL" ]; then clean openssl rand -hex 32 | put_secret SEAL_MASTER_KEY "$ENGINE_REPO"; else say "sealing master key already stored; keeping it"; fi

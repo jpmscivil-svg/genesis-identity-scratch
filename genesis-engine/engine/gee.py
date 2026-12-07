@@ -21,7 +21,7 @@ ORDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 CIPHER = "openssl aes-256-cbc pbkdf2 iter 200000 md sha256"
 SCRUBBED_ENV = ("SEAL_MASTER_KEY", "REVIEW_TOKEN", "GEE_PASS", "GH_TOKEN", "GITHUB_TOKEN", "ENGINE_TOKEN", "DOORBELL_TOKEN",
                 "CODEX_AUTH_JSON", "QUEUE_TOKEN")
-ENGINE_VERSION = "gee 0.5.1"
+ENGINE_VERSION = "gee 0.5.2"
 # The worker signs in with the founder's ChatGPT account. Codex then offers that account's connected apps
 # (GitHub incl. review/merge, Gmail, Drive, ...) and other agentic surfaces. None of that may reach a worker:
 # every one is switched off on each call, and a run whose log shows any app/MCP tool call is discarded.
@@ -55,6 +55,7 @@ def forbidden_tool_events(text):
         if "mcp" in typ or "app" in typ or "codex_apps" in meta or meta.startswith("mcp__"):
             hits += 1
     return hits
+INPUT_BUDGET = 64 * 1024 * 1024
 USAGE_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")
 ABANDONED = "abandoned (lease expired, worker presumed dead)"
 STUB_TAG = "[STUB - not an OpenAI answer]"
@@ -976,25 +977,35 @@ class StubExecutor:
         return {"answer": answer, "usage": None, "model": "stub", "executor_version": "stub"}
 
 
+def file_list(paths, cap=150):
+    """Input list for the prompt. The prompt is one command-line argument (128 KiB at most on Linux), so a long
+    list is cut: the rest is named by count and the worker lists the folder itself."""
+    lines = ["- inputs/%s" % p for p in paths[:cap]]
+    if len(paths) > cap:
+        lines.append("- ... and %d more files under inputs/ (all were copied and hash-checked; run `find inputs -type f` "
+                     "to list them)" % (len(paths) - cap))
+    return "\n".join(lines)
+
+
 def codex_prompt(job):
     t = job["type"]
     if t == "ping":
         return "Reply with exactly: PONG %s" % job.get("nonce")
     if t == "analysis_task":
-        files = "\n".join("- inputs/%s" % (i.get("path") if isinstance(i, dict) else i) for i in job.get("inputs") or [])
+        files = file_list([i.get("path") if isinstance(i, dict) else i for i in job.get("inputs") or []])
         return ("You are a verification worker. %s Do the task below and give your complete answer as your final "
                 "message.\n\nTASK:\n%s" % (("The input files are at these exact paths, relative to the current "
                                              "directory:\n%s\n" % files) if files else "There are no input files.",
                                             job.get("prompt")))
     if t == "document_review_request":
         ds = job.get("documents") or []
-        docs = "\n".join("- inputs/%s" % d.get("path") for d in ds)
+        docs = file_list([d.get("path") for d in ds])
         verified = "sha256-checked against the request" if ds and all(d.get("sha256") for d in ds) else "NOT hash-checked"
         return ("You are an independent reviewer. Read these documents (" + verified + "):\n%s\n\nRequest:\n%s\n\n"
                 "Give your full review in Markdown as your final message. Cite file and section for each finding. "
                 "Do not modify any file." % (docs, job.get("ask")))
     if t == "research_request":
-        files = "\n".join("- inputs/%s" % (i.get("path") if isinstance(i, dict) else i) for i in job.get("inputs") or [])
+        files = file_list([i.get("path") if isinstance(i, dict) else i for i in job.get("inputs") or []])
         return ("You are an independent researcher with live web search. Use web search yourself; do not rely on memory "
                 "for anything that can change. Cite every claim with its URL and the page's date (or 'undated'). Say "
                 "plainly what you could not find. %s Give your complete answer in Markdown as your final message, ending "
@@ -1152,8 +1163,10 @@ def copy_inputs(ctx, workdir, items):
                 raise blocked("INPUT_PATH_ESCAPE", "input path leaves the queue: %s" % rel)
             if not os.path.isfile(src):
                 raise blocked("INPUT_MISSING", "input not found: %s" % rel)
+            if os.path.getsize(src) > INPUT_BUDGET:
+                raise blocked("INPUT_TOO_LARGE", "input %s is larger than %d bytes" % (rel, INPUT_BUDGET))
             with open(src, "rb") as f:
-                data = f.read()
+                data = f.read(INPUT_BUDGET + 1)
             want = item.get("sha256") if isinstance(item, dict) else None
             if want and sha256_hex(data) != str(want).lower():
                 raise blocked("INPUT_HASH_MISMATCH", "sha256 of %s is %s, request says %s" % (rel, sha256_hex(data), want))
@@ -1204,8 +1217,12 @@ def h_research(ctx, job, claim, wd, ex):
     if not isinstance(job.get("prompt"), str):
         raise blocked("INVALID_FIELDS", "research_request needs a string `prompt`")
     out = answer_job(ctx, job, wd, ex, job.get("inputs") or [], "research.md")
-    if not re.search(r"https?://", out["result"]["answer"]):
+    full = next(iter((out.get("files") or {}).values()), b"").decode("utf-8", "replace")
+    if not re.search(r"https?://", full):
         raise JobFinal("failed", "RESEARCH_WITHOUT_SOURCES", "the answer cites no web source; a research job must")
+    if not (out["result"].get("web_search_calls") or 0) > 0:
+        raise JobFinal("failed", "RESEARCH_WITHOUT_SEARCH", "the worker's log shows no web search; links cannot be "
+                       "from live research")
     return out
 
 
@@ -1321,7 +1338,14 @@ def order_of(job):
     return order
 
 
+def seals_enabled():
+    """Seal creation is a founder decision: only the founder's workflow can switch it on (GEE_SEALS=on)."""
+    return test_mode() or os.environ.get("GEE_SEALS") == "on"
+
+
 def h_seal(ctx, job, claim, wd, ex):
+    if not seals_enabled():
+        raise blocked("SEALS_DISABLED", "seal creation is switched off in the founder's engine workflow (GEE_SEALS)")
     order, spec = order_of(job), job.get("spec")
     if not isinstance(spec, dict) or not spec.get("sha256"):
         raise blocked("INVALID_FIELDS", "seal_request needs spec {path, sha256}")
@@ -1550,6 +1574,8 @@ def process(ctx, ex, job, claim, gate=None):
         if gate and not getattr(_wave, "arrived", False):
             _wave.arrived = True
             gate.arrive(None)
+        if gate and gate.error:   # a failed teardown stops Codex for the rest of the run, whoever saw it
+            ctx.halt_codex = True
         if wd:
             remove_tree(wd)
     finished = now()
@@ -1630,6 +1656,8 @@ def run_engine(queue, worker_id=None, run_id=None, max_parallel=2, executor="aut
             gate = WaveGate(n_codex, worker_user()) if uses_codex and worker_user() and n_codex else None
             with ThreadPoolExecutor(max_workers=len(claimed)) as pool:
                 jobs += list(pool.map(lambda jc: process(ctx, ex, *jc, gate=gate), claimed))
+            if gate and gate.error:
+                ctx.halt_codex = True
         if not drain or (not claimed and not house):
             break
     counts = {}
