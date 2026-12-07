@@ -1,4 +1,4 @@
-"""Runner probe for gee v0.4 walls (production mode, no secrets: canaries only). Prints PASS/FAIL lines."""
+"""Runner probe for gee v0.4/v0.5 walls (production mode, no secrets: canaries only). Prints PASS/FAIL lines."""
 import json, os, subprocess, sys, tempfile
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "engine"))
 import gee
@@ -79,6 +79,47 @@ try:
     check("receipt names codex version", r.get("executor_version", "").startswith("codex-cli"), r.get("executor_version"))
 except Exception as e:
     check("fake codex as worker", False, repr(e))
+# ---- v0.5: wave gate (verified teardown before any read), engine-owned work root, `--` before the prompt
+import threading
+fake2 = os.path.join(fake_dir, "codex")
+open(fake2, "w").write('#!/bin/sh\nout=""; prev=""; last=""\nwhile [ $# -gt 0 ]; do [ "$1" = "-o" ] && out="$2"; '
+                       'prev="$last"; last="$1"; shift; done\n'
+                       '[ "$prev" = "--" ] || { echo "no -- before prompt" >&2; exit 9; }\n'
+                       'setsid nohup sleep 300 >/dev/null 2>&1 &\n'          # a descendant that outlives codex
+                       'w="$(pwd)"; mv "$w" "$w.moved" 2>/dev/null && echo MOVED > /tmp/gee-moved.txt\n'
+                       'printf "answer %s" "$last" > "$out"\n'
+                       'echo \'{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}\'\n')
+os.chmod(fake2, 0o755)
+gate = gee.WaveGate(2, "gee-worker")
+answers, errs, wds = {}, {}, {}
+
+def job(i):
+    gee._wave.gate, gee._wave.arrived = gate, False
+    wd = gee.work_dir("gee-job-")
+    wds[i] = (wd, os.stat(wd).st_ino)
+    try:
+        answers[i] = gee.CodexExecutor().run({"id": "Q%d" % i, "type": "ping", "nonce": "n%d" % i}, wd, 60)["answer"]
+    except Exception as e:
+        errs[i] = repr(e)
+
+ts = [threading.Thread(target=job, args=(i,)) for i in (1, 2)]
+[t.start() for t in ts]; [t.join(120) for t in ts]
+left = subprocess.run(["pgrep", "-u", "gee-worker"], capture_output=True, text=True).stdout.split()
+check("v0.5 two parallel jobs answered (prompt after --)", len(answers) == 2 and all("Reply" in a or "PONG" in a or "answer" in a for a in answers.values()), (answers, errs))
+check("v0.5 wave gate left no worker process (setsid descendant killed)", not left, left)
+check("v0.5 worker could not move its work folder out of the engine-owned root", not os.path.exists("/tmp/gee-moved.txt")
+      and all(os.path.isdir(w) and os.stat(w).st_ino == ino for w, ino in wds.values()), wds)
+check("v0.5 work folders returned to the engine", all(os.stat(w).st_uid == os.getuid() for w, _ in wds.values()))
+st = os.stat(gee.work_root())
+check("v0.5 work root is engine-owned 0711", st.st_uid == os.getuid() and (st.st_mode & 0o777) == 0o711, oct(st.st_mode))
+check("v0.5 wall accounts valid", gee.wall_problem("gee-worker") is None and gee.wall_problem("gee-calib") is None,
+      (gee.wall_problem("gee-worker"), gee.wall_problem("gee-calib")))
+try:   # calibration: a test file that forges a passing record but exits non-zero must not pass
+    FORGE = T + "import atexit, os\natexit.register(lambda: (print('GEE-CAL {\"run\": 1, \"failures\": 0, \"errors\": 0, \"skipped\": 0, \"import_errors\": 0}'), os._exit(1)))\n"
+    gee.calibrate(bundle(FORGE, "def f(x):\n    return 2*x\n", "def f(x):\n    return x\n"))
+    check("v0.5 calibration refuses a forged record with a failing exit code", False, "passed")
+except gee.JobFinal as e:
+    check("v0.5 calibration refuses a forged record with a failing exit code", e.diag["code"] == "CALIBRATION_FAILED", e.diag)
 openssl_ok = gee.openssl_crypt(gee.openssl_crypt(b"abc", "p" * 64), "p" * 64, decrypt=True) == b"abc"
 check("openssl passphrase via fd works on runner", openssl_ok)
 print("SUMMARY %d/%d PASS" % (sum(results), len(results)))

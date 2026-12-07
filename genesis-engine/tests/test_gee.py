@@ -13,11 +13,12 @@ GEE_PY = os.path.join(ENGINE_DIR, "gee.py")
 KEY = "unit-test-master-key-0f9e8d7c6b5a"
 SPEC = b"# Spec (synthetic)\nclamp(x, lo, hi) returns x limited to the closed range [lo, hi].\n"
 FAKE_CODEX = r"""#!/bin/sh
-out=""; last=""
+out=""; last=""; prev=""
 while [ $# -gt 0 ]; do
   if [ "$1" = "-o" ]; then out="$2"; fi
-  last="$1"; shift
+  prev="$last"; last="$1"; shift
 done
+[ "$prev" = "--" ] || { echo "prompt not after --" >&2; exit 9; }
 case "$FAKE_CODEX_MODE" in
   ok)
     echo '{"type":"thread.started","thread_id":"t1"}'
@@ -440,7 +441,15 @@ class SealTests(Base):
         release("blocked", "FREEZE_SHA_MISMATCH", frozen_candidate={"head_sha": "b" * 40})
         release("blocked", "COMMITMENT_MISMATCH", commitment_sha256="0" * 64)
         release("blocked", "SEAL_KEY_MISSING", env={})
-        release("blocked", "PLAINTEXT_HASH_MISMATCH", env={"SEAL_MASTER_KEY": "wrong-key"})
+        release("blocked", "SEAL_RECEIPT_NOT_AUTHENTIC", env={"SEAL_MASTER_KEY": "wrong-key"})
+        # a queue writer edits the seal receipt: its engine proof no longer matches
+        sr_path = os.path.join(self.rq, "receipts", c["request_id"] + ".json")
+        orig = open(sr_path, "rb").read()
+        forged = json.loads(orig)
+        forged["result"]["engine_mac"] = "0" * 64
+        self.submit(files={"receipts/%s.json" % c["request_id"]: json.dumps(forged).encode()})
+        release("blocked", "SEAL_RECEIPT_NOT_AUTHENTIC")
+        self.submit(files={"receipts/%s.json" % c["request_id"]: orig})
         self.assertFalse(os.path.exists(os.path.join(self.pull(), "released", "WO-REL")))
         r = release("done", None)
         rel = os.path.join(self.pull(), "released", "WO-REL")
@@ -697,3 +706,73 @@ class ForbiddenToolTest(unittest.TestCase):
         bad = '{"type":"item.started","item":{"type":"mcp_tool_call","server":"codex_apps","tool":"github_merge_pull_request"}}'
         self.assertEqual(gee.forbidden_tool_events(ok), 0)
         self.assertEqual(gee.forbidden_tool_events(ok + "\n" + bad), 1)
+
+
+class HardeningV05Test(unittest.TestCase):
+    def test_cycles_iterative_deep_chain(self):
+        st = gee.State.__new__(gee.State)
+        st.valid = {"Q%05d" % i: {"depends_on": ["Q%05d" % (i - 1)] if i else []} for i in range(6000)}
+        self.assertEqual(st._cycles(), set())
+        st.valid["Q00000"]["depends_on"] = ["Q00003"]   # cycle 0-1-2-3, everything after depends on it
+        bad = st._cycles()
+        self.assertEqual(len(bad), 6000)
+        st.valid = {"A": {"depends_on": ["B"]}, "B": {"depends_on": ["A"]}, "C": {"depends_on": []},
+                    "D": {"depends_on": ["C", "A"]}}
+        self.assertEqual(st._cycles(), {"A", "B", "D"})
+
+    def test_read_nofollow_refuses_fifo_without_blocking(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        f = os.path.join(d, "fifo")
+        os.mkfifo(f)
+        t = time.time()
+        with self.assertRaises(OSError):
+            gee.read_nofollow(f)
+        self.assertLess(time.time() - t, 2)
+
+    def test_non_answer_check_only_for_short_answers(self):
+        self.assertTrue(gee.NO_ACCESS.search("I couldn't access the file."))
+        long_ok = "VERDICT: pass.\n" + "x" * 2000 + "\nI could not open the original Drive documents."
+        self.assertGreaterEqual(len(long_ok), 1500)   # answer_job ignores the pattern in answers this long
+
+    def test_wall_problem(self):
+        self.assertIn("does not exist", gee.wall_problem("no-such-user-gee-xyz"))
+        self.assertIn("root", gee.wall_problem("root"))
+        me = __import__("pwd").getpwuid(os.getuid()).pw_name
+        if os.getuid() != 0:
+            self.assertIn("engine's own", gee.wall_problem(me))
+
+    def test_wave_gate_tears_down_once_after_all_arrive(self):
+        calls = []
+        with mock.patch.object(gee, "kill_user", lambda u: calls.append(("kill", u))), \
+                mock.patch.object(gee, "take_back", lambda p: calls.append(("take", p))):
+            g = gee.WaveGate(3, "w")
+            ts_ = [threading.Thread(target=g.arrive, args=(p,)) for p in ("a", "b")]
+            for t in ts_:
+                t.start()
+            time.sleep(0.2)
+            self.assertEqual(calls, [], "nothing is taken back while a job is still running")
+            g.arrive(None)
+            for t in ts_:
+                t.join(5)
+        self.assertEqual(calls[0], ("kill", "w"))
+        self.assertEqual(sorted(calls[1:]), [("take", "a"), ("take", "b")])
+
+    def test_wave_gate_failure_blocks_readers(self):
+        def boom(u):
+            raise gee.JobFinal("blocked", "WORKER_TEARDOWN_FAILED", "x", halt=True)
+        with mock.patch.object(gee, "kill_user", boom):
+            g = gee.WaveGate(1, "w")
+            with self.assertRaises(gee.JobFinal):
+                g.arrive("a")
+
+    def test_freeze_line_and_mac(self):
+        line = gee.freeze_line("WO-X", "p" * 64, "o/r", 5, "a" * 40)
+        self.assertEqual(line, "GENESIS FREEZE order=WO-X commitment=%s repo=o/r pr=5 head=%s" % ("p" * 64, "a" * 40))
+        m = gee.seal_mac("k", "WO-X", "Q1", "d", "P", "E")
+        self.assertNotEqual(m, gee.seal_mac("k2", "WO-X", "Q1", "d", "P", "E"))
+        self.assertNotEqual(m, gee.seal_mac("k", "WO-X", "Q1", "d", "P", "E2"))
+
+    def test_raw_tool_marker(self):
+        self.assertEqual(gee.forbidden_tool_events('not json "server": "codex_apps"'), 1)
+        self.assertEqual(gee.forbidden_tool_events('{"item":{"type":"agent_message","text":"\\"server\\": \\"codex_apps\\""}}'), 0)

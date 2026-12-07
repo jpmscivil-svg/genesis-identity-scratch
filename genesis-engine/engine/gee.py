@@ -7,7 +7,7 @@ sealing, receipts); only the reasoning step is delegated to an executor.
 Python 3 stdlib only, plus the `git` and `openssl` binaries.
 """
 import argparse, datetime as dt, hashlib, hmac, io, json, os, random, re, secrets
-import shutil, signal, socket, stat, subprocess, sys, tarfile, tempfile, threading, time
+import pwd, shutil, signal, socket, stat, subprocess, sys, tarfile, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 
 SUBDIRS = ("requests", "claims", "attempts", "receipts", "artifacts", "bundles", "commitments",
@@ -21,7 +21,7 @@ ORDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 CIPHER = "openssl aes-256-cbc pbkdf2 iter 200000 md sha256"
 SCRUBBED_ENV = ("SEAL_MASTER_KEY", "REVIEW_TOKEN", "GEE_PASS", "GH_TOKEN", "GITHUB_TOKEN", "ENGINE_TOKEN", "DOORBELL_TOKEN",
                 "CODEX_AUTH_JSON", "QUEUE_TOKEN")
-ENGINE_VERSION = "gee 0.4"
+ENGINE_VERSION = "gee 0.5"
 # The worker signs in with the founder's ChatGPT account. Codex then offers that account's connected apps
 # (GitHub incl. review/merge, Gmail, Drive, ...) and other agentic surfaces. None of that may reach a worker:
 # every one is switched off on each call, and a run whose log shows any app/MCP tool call is discarded.
@@ -31,11 +31,18 @@ CODEX_DISABLED_FEATURES = ("apps", "plugins", "remote_plugin", "plugin_sharing",
                            "tool_suggest", "skill_mcp_dependency_install", "daemon_auto_start", "daemon_updates")
 
 
+RAW_TOOL_MARK = re.compile(r'(?<!\\)"(?:type|server|tool|name)"\s*:\s*"(?:mcp_tool_call|codex_apps|mcp__[^"]*)"', re.I)
+
+
 def forbidden_tool_events(text):
     """Structured check of the Codex event log (not of answer text): any item whose type mentions mcp/app, or that
     names an MCP server or the codex_apps connector."""
     hits = 0
     for line in text.splitlines():
+        # structural markers (unescaped quotes: never inside an answer's text), whatever the event shape
+        if RAW_TOOL_MARK.search(line):
+            hits += 1
+            continue
         try:
             ev = json.loads(line)
         except ValueError:
@@ -114,10 +121,11 @@ def write_bytes(path, data):
 
 def read_nofollow(path, limit=None):
     """Read a file the engine did not write itself, refusing symlinks and non-regular files."""
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)   # O_NONBLOCK: a FIFO cannot stall the engine
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError("not a regular file: %s" % os.path.basename(path))
+        os.set_blocking(fd, True)
         with os.fdopen(fd, "rb") as f:
             fd = None
             return f.read() if limit is None else f.read(limit)
@@ -203,33 +211,123 @@ def calib_user():
     return os.environ.get("GEE_CALIB_USER") or None
 
 
+def wall_problem(user):
+    """A wall account must exist, be unprivileged and be different from the engine and from the other wall."""
+    try:
+        pw = pwd.getpwnam(user)
+    except KeyError:
+        return "account %s does not exist" % user
+    if pw.pw_uid == 0 or pw.pw_gid == 0:
+        return "account %s is root-equivalent" % user
+    if pw.pw_uid == os.getuid():
+        return "account %s is the engine's own account" % user
+    others = [u for u in (worker_user(), calib_user()) if u and u != user]
+    for o in others:
+        try:
+            if pwd.getpwnam(o).pw_uid == pw.pw_uid:
+                return "accounts %s and %s share a uid" % (user, o)
+        except KeyError:
+            pass
+    return None
+
+
 def require_wall(user, what):
-    if not user and not test_mode():
-        raise JobFinal("blocked", "WORKER_WALL_MISSING", "refusing to run %s without a separate unix account" % what,
-                       halt=True)
+    if not user:
+        if not test_mode():
+            raise JobFinal("blocked", "WORKER_WALL_MISSING", "refusing to run %s without a separate unix account" % what,
+                           halt=True)
+        return
+    why = wall_problem(user)
+    if why:
+        raise JobFinal("blocked", "WORKER_WALL_INVALID", "refusing to run %s: %s" % (what, why), halt=True)
 
 
 def _sudo(*cmd):
-    return subprocess.run(["sudo", "-n", *cmd], capture_output=True, env=git_env(), check=False)
+    return subprocess.run(["sudo", "-n", *cmd], capture_output=True, env=git_env(), check=False, timeout=120)
+
+
+def _sudo_ok(what, *cmd):
+    r = _sudo(*cmd)
+    if r.returncode != 0:
+        raise JobFinal("blocked", "WALL_OPERATION_FAILED", "%s failed (exit %d); the engine stops using the wall for "
+                       "this run" % (what, r.returncode), halt=True)
 
 
 def hand_to(user, path):
-    """Give a work folder to `user` only (0700). -h/-P: never follow a symlink found inside."""
+    """Give a work folder to `user` only (0700). -h/-P: never follow a symlink found inside. The folder sits in an
+    engine-owned parent (work_root), so the account cannot rename or replace the folder itself."""
     if user:
-        _sudo("chown", "-R", "-h", "-P", "%s:%s" % (user, user), path)
-        _sudo("chmod", "-R", "u+rwX,go-rwx", path)
+        _sudo_ok("handing the work folder to the wall account", "chown", "-R", "-h", "-P", "%s:%s" % (user, user), path)
+        _sudo_ok("restricting the work folder", "chmod", "-R", "u+rwX,go-rwx", path)
 
 
 def take_back(path):
-    """Return a work folder to the engine account before the engine reads anything in it."""
+    """Return a work folder to the engine account. Callers only do this after kill_user() has verified that the
+    wall account has no process left, so nothing can change the tree while (or after) it is taken back."""
     if worker_user() or calib_user():
-        _sudo("chown", "-R", "-h", "-P", "%d:%d" % (os.getuid(), os.getgid()), path)
+        _sudo_ok("taking the work folder back", "chown", "-R", "-h", "-P", "%d:%d" % (os.getuid(), os.getgid()), path)
 
 
 def kill_user(user):
-    """Kill every process of a wall account (used when no other job of that account can be running)."""
-    if user:
+    """Kill every process of a wall account and verify that none is left (bounded). Raises if any survives."""
+    if not user:
+        return
+    for _ in range(40):
         _sudo("pkill", "-KILL", "-u", user)
+        r = _sudo("pgrep", "-u", user)
+        if r.returncode == 1:   # 1 = no process matched
+            return
+        time.sleep(0.25)
+    raise JobFinal("blocked", "WORKER_TEARDOWN_FAILED", "processes of %s survived 10 s of kill attempts; the engine "
+                   "reads nothing from it and stops" % user, halt=True)
+
+
+_WORK_ROOT = []
+
+
+def work_root():
+    """Engine-owned parent (0711) for every work folder: a wall account can enter its own folder but cannot rename,
+    delete or replace the folder entry, which it could do in a shared sticky /tmp once it owns the entry."""
+    if not _WORK_ROOT:
+        d = tempfile.mkdtemp(prefix="gee-run-")
+        os.chmod(d, 0o711)
+        _WORK_ROOT.append(d)
+    return _WORK_ROOT[0]
+
+
+def work_dir(prefix):
+    return tempfile.mkdtemp(prefix=prefix, dir=work_root())
+
+
+_wave = threading.local()
+
+
+class WaveGate:
+    """Parallel Codex jobs share one worker account, so no single job can kill that account's processes. Each job
+    arrives here after its Codex process ends; the last one to arrive kills and verifies the whole account, takes
+    every folder back, then releases all of them. Only then does any job read what the worker wrote."""
+
+    def __init__(self, n, user):
+        self.n, self.user, self.dirs, self.cv, self.done, self.error = n, user, [], threading.Condition(), False, None
+
+    def arrive(self, path=None):
+        with self.cv:
+            if path:
+                self.dirs.append(path)
+            self.n -= 1
+            if self.n <= 0 and not self.done:
+                try:
+                    kill_user(self.user)
+                    for d in self.dirs:
+                        take_back(d)
+                except JobFinal as e:
+                    self.error = e
+                self.done = True
+                self.cv.notify_all()
+            while not self.done:
+                self.cv.wait()
+            if self.error and path:
+                raise self.error
 
 
 def remove_tree(path):
@@ -259,6 +357,8 @@ def run_child(cmd, cwd, timeout, env=None, user=None, net=True, extra_env=None):
         cmd, timeout_outer = as_user(user, cmd, timeout, extra_env, net, cwd), timeout + 20
     else:
         timeout_outer = timeout
+    gate = getattr(_wave, "gate", None) if user and user == worker_user() and not getattr(_wave, "arrived", False) else None
+    arrived = False
     try:
         p = subprocess.Popen(cmd, cwd="/" if user else cwd, env=env if env is not None else child_env(), stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
@@ -271,10 +371,24 @@ def run_child(cmd, cwd, timeout, env=None, user=None, net=True, extra_env=None):
                 os.killpg(p.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            p.communicate()
+            if user and not gate:
+                kill_user(user)
+            try:   # bounded: a surviving descendant holding a pipe must not hang the engine
+                p.communicate(timeout=15)
+            except subprocess.TimeoutExpired:
+                for f in (p.stdout, p.stderr):
+                    try:
+                        f.close()
+                    except OSError:
+                        pass
             raise ExecError("TIMEOUT", "executor exceeded timeout of %ss" % timeout, outcome="timeout")
     finally:
-        if user:
+        if gate:
+            arrived = True
+            _wave.arrived = True
+            gate.arrive(cwd)
+        elif user:
+            kill_user(user)   # nothing else of this account may run now: verify it is empty before taking back
             take_back(cwd)
     return p.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
 
@@ -363,7 +477,8 @@ class Ctx:
                 last = redact(r.stderr.strip()[-300:])
                 try:   # ambiguous result: the remote may have accepted the push although the client saw a failure
                     self.fetch()
-                    if self.git("rev-parse", "%s/%s" % (self.remote, self.branch)).stdout.strip() == mine:
+                    if self.git("merge-base", "--is-ancestor", mine, "%s/%s" % (self.remote, self.branch),
+                                check=False).returncode == 0:
                         return value
                 except EngineFault:
                     pass
@@ -456,24 +571,38 @@ class State:
 
     def _cycles(self):
         """Ids that sit on (or depend on) a dependency cycle: they can never run."""
-        bad, done = set(), set()
-
-        def visit(rid, path):
-            if rid in path:
-                bad.update(path[path.index(rid):])
-                return True
-            if rid in done or rid not in self.valid:
-                return rid in bad
-            hit = False
-            for d in self.valid[rid].get("depends_on", []):
-                hit = visit(d, path + [rid]) or hit
-            done.add(rid)
-            if hit:
-                bad.add(rid)
-            return hit
-
-        for rid in sorted(self.valid):
-            visit(rid, [])
+        # Iterative (no recursion limit): a node is bad if it is on a cycle or depends on a bad node.
+        deps = {r: [d for d in self.valid[r].get("depends_on", []) if d in self.valid] for r in self.valid}
+        WHITE, GREY, BLACK = 0, 1, 2
+        color, bad = {r: WHITE for r in deps}, set()
+        for root in sorted(deps):
+            if color[root] != WHITE:
+                continue
+            stack, path = [(root, iter(deps[root]))], [root]
+            color[root] = GREY
+            while stack:
+                node, it = stack[-1]
+                nxt = next(it, None)
+                if nxt is None:
+                    stack.pop()
+                    path.pop()
+                    color[node] = BLACK
+                    if any(d in bad for d in deps[node]):
+                        bad.add(node)
+                    continue
+                if color[nxt] == GREY:
+                    bad.update(path[path.index(nxt):])
+                elif color[nxt] == WHITE:
+                    color[nxt] = GREY
+                    stack.append((nxt, iter(deps[nxt])))
+                    path.append(nxt)
+        changed = True
+        while changed:   # propagate to everything that depends on a bad node
+            changed = False
+            for r, ds in deps.items():
+                if r not in bad and any(d in bad for d in ds):
+                    bad.add(r)
+                    changed = True
         return bad
 
     @staticmethod
@@ -494,7 +623,8 @@ class State:
                 return "waiting-deps", d
             if self.receipts[d].get("status") != "done":
                 return "dep-failed", d
-            if self.receipts[d].get("executor") == "stub" and not test_mode():
+            if not test_mode() and self.receipts[d].get("type") in EXECUTOR_TYPES and \
+                    self.receipts[d].get("executor") != "codex":
                 return "dep-stub", d
         claims = self.claims.get(rid, {})
         top = max(claims, default=0)
@@ -719,6 +849,7 @@ suite.run(res)
 imp = sum(1 for t, _ in res.errors if type(t).__name__ == "_FailedTest") + len(getattr(unittest.defaultTestLoader, "errors", []))
 print("GEE-CAL " + json.dumps({"run": res.testsRun, "failures": len(res.failures), "errors": len(res.errors),
                                 "skipped": len(res.skipped), "import_errors": imp}))
+sys.exit(0 if res.wasSuccessful() and not res.skipped else 1)
 """
 
 
@@ -741,7 +872,7 @@ def calibrate(bundle):
     res = {}
     tests = {n: read_nofollow(os.path.join(bundle, n)) for n in bundle_files(bundle) if n.startswith("tests/")}
     for name in ("good", "bad"):
-        scratch = tempfile.mkdtemp(prefix="gee-cal-")
+        scratch = work_dir("gee-cal-")
         try:
             for rel, data in tests.items():
                 write_bytes(os.path.join(scratch, rel[len("tests/"):]), data)
@@ -749,23 +880,26 @@ def calibrate(bundle):
             write_bytes(os.path.join(scratch, "gee_cal_runner.py"), CAL_RUNNER.encode())
             env = {"PATH": os.environ.get("PATH", ""), "HOME": scratch, "PYTHONDONTWRITEBYTECODE": "1"}
             try:
-                rc, out, _ = run_child([sys.executable, "gee_cal_runner.py"], scratch, 120, env, user=user, net=False)
-                res[name] = _cal_counts(out)
+                rc, out, _ = run_child([sys.executable, "-I", "gee_cal_runner.py"], scratch, 120, env, user=user, net=False)
+                res[name] = dict(_cal_counts(out), rc=rc)
             except ExecError:
                 res[name] = {"timeout": True}
         finally:
             kill_user(user)
             remove_tree(scratch)
     g, b = res["good"], res["bad"]
-    good_ok = not g.get("timeout") and g.get("run", 0) > 0 and g.get("import_errors") == 0 and \
+    good_ok = not g.get("timeout") and g.get("rc") == 0 and g.get("run", 0) > 0 and g.get("import_errors") == 0 and \
         g.get("failures") == 0 and g.get("errors") == 0 and g.get("skipped") == 0
-    bad_ok = not b.get("timeout") and b.get("run") == g.get("run") and b.get("import_errors") == 0 and b.get("failures", 0) >= 1
+    bad_ok = not b.get("timeout") and b.get("rc") == 1 and b.get("errors") == 0 and b.get("skipped") == 0 and \
+        b.get("run") == g.get("run") and b.get("import_errors") == 0 and b.get("failures", 0) >= 1
     if not (good_ok and bad_ok):
         raise JobFinal("failed", "CALIBRATION_FAILED",
                        "good.py: %s (must load all tests and pass them all); bad.py: %s (same tests must load and at least "
                        "one must fail by assertion); nothing sealed" % (json.dumps(g, sort_keys=True), json.dumps(b, sort_keys=True)))
     return {"good": "pass", "bad": "fail", "tests_count": g["run"], "bad_failures": b["failures"], "bad_errors": b["errors"],
-            "gate": "well-formedness only; the specification's reference run is what binds"}
+            "gate": "well-formedness only; the specification's reference run is what binds",
+            "trust": "advisory: these counts are reported by the sealed tests' own process (untrusted code), so they "
+                     "cannot prove what ran; the observer's reference run is the binding evidence"}
 
 
 def retrieval_check(ctx, order, commitment, key):
@@ -917,7 +1051,7 @@ class CodexExecutor:
     def version(cls):
         if cls._version is None:
             try:
-                r = subprocess.run(["codex", "--version"], capture_output=True, text=True, timeout=30, env=child_env())
+                r = subprocess.run([codex_bin(), "--version"], capture_output=True, text=True, timeout=30, env=child_env())
                 m = re.search(r"\d+\.\d+\.\d+[\w.-]*", r.stdout + r.stderr)
                 cls._version = m.group(0) if m else "unknown"
             except (OSError, subprocess.SubprocessError):
@@ -929,7 +1063,7 @@ class CodexExecutor:
         model = os.environ.get("GEE_CODEX_MODEL") or None
         last_path = os.path.join(workdir, ".last_message.txt")
         flags = [a for f in CODEX_DISABLED_FEATURES for a in ("--disable", f)]
-        cmd = ["codex"] + flags + (["--search"] if job["type"] == "research_request" else []) + ["exec", "--json", "--skip-git-repo-check", "--ephemeral", "--sandbox", "workspace-write",
+        cmd = [codex_bin()] + flags + (["--search"] if job["type"] == "research_request" else []) + ["exec", "--json", "--skip-git-repo-check", "--ephemeral", "--sandbox", "workspace-write",
                "-C", workdir, "-o", last_path]
         if job["type"] == "analysis_task" and isinstance(job.get("output_schema"), dict):
             write_json(os.path.join(workdir, ".output_schema.json"), job["output_schema"])
@@ -939,7 +1073,8 @@ class CodexExecutor:
         if model:
             cmd += ["-m", model]
         try:
-            rc, out, err = run_child(cmd + [codex_prompt(job)], workdir, timeout, user=worker_user())
+            # "--" ends the options: `-i` takes several values and would otherwise swallow the prompt
+            rc, out, err = run_child(cmd + ["--", codex_prompt(job)], workdir, timeout, user=worker_user())
         except FileNotFoundError:
             raise JobFinal("blocked", "CODEX_NOT_INSTALLED", "the codex binary is not on PATH", halt=True)
         finally:
@@ -968,6 +1103,11 @@ class CodexExecutor:
         if last is None:
             raise ExecError("CODEX_NO_ANSWER", "codex exec exited 0 but produced no final message", rc)
         return dict(info, answer=last)
+
+
+def codex_bin():
+    """Absolute path of the codex binary the runner installed and verified (GEE_CODEX_BIN); bare name in tests."""
+    return os.environ.get("GEE_CODEX_BIN") or "codex"
 
 
 def resolve_executor(spec):
@@ -1023,7 +1163,7 @@ def answer_job(ctx, job, wd, ex, inputs, name):
     seen = copy_inputs(ctx, wd, inputs)
     r = ex.run(job, wd, job.get("timeout_s", 600))
     answer = r["answer"] if isinstance(r["answer"], str) else json.dumps(r["answer"], indent=2)
-    if inputs and NO_ACCESS.search(answer[:600]):
+    if inputs and len(answer) < 1500 and NO_ACCESS.search(answer):
         # The worker answered, but says it could not read its inputs: a non-answer must never pass as "done".
         raise JobFinal("failed", "WORKER_COULD_NOT_READ_INPUTS",
                        "the worker reported it could not read its inputs: %s" % redact(answer[:300]))
@@ -1230,7 +1370,20 @@ def h_seal(ctx, job, claim, wd, ex):
            "executor_version": r.get("executor_version") or commitment.get("executor_version"), "inputs": seen}
     if not (check["e_check"] and check["p_check"]):
         raise JobFinal("failed", "RETRIEVAL_CHECK_FAILED", "bundle fetched from a fresh clone did not verify", out=out)
+    out["result"]["engine_mac"] = seal_mac(key, order, job["id"], digest, commitment["P"], commitment["E"])
     return out
+
+
+def seal_mac(key, order, request_id, request_sha256, P, E):
+    """Proof that THIS engine (holder of the founder-only sealing key) sealed and retrieval-checked the bundle.
+    Anyone who can write the queue can write a receipt, but nobody without the key can produce this value."""
+    msg = "gee-seal-v1|%s|%s|%s|%s|%s|retrieval-ok" % (order, request_id, request_sha256, P, E)
+    return hmac.new(hashlib.sha256(("gee-receipt-mac|" + key).encode()).digest(), msg.encode(), hashlib.sha256).hexdigest()
+
+
+def freeze_line(order, P, repo, pr, head):
+    """The exact line a founder freeze comment must contain: it binds the authorisation to this one release."""
+    return "GENESIS FREEZE order=%s commitment=%s repo=%s pr=%d head=%s" % (order, P, repo, pr, head)
 
 
 def freeze_authors():
@@ -1265,6 +1418,15 @@ def release_gate(ctx, job):
     rc = (seal.get("result") or {}).get("retrieval_check") or {}
     if seal.get("status") != "done" or not (rc.get("e_check") and rc.get("p_check")) or seal.get("executor") == "stub" and not test_mode():
         raise blocked("SEAL_NOT_VERIFIED", "the seal of %s has no successful, retrieval-checked receipt" % order)
+    key = os.environ.get("SEAL_MASTER_KEY") or ""
+    if not key:
+        raise blocked("SEAL_KEY_MISSING", "SEAL_MASTER_KEY is not set for this worker")
+    sr = seal.get("result") or {}
+    want_mac = seal_mac(key, order, str(c.get("request_id")), str(c.get("request_sha256")), str(c.get("P")), str(c.get("E")))
+    if not key or not isinstance(sr.get("engine_mac"), str) or not hmac.compare_digest(sr["engine_mac"], want_mac) \
+            or sr.get("P") != c.get("P") or sr.get("E") != c.get("E"):
+        raise blocked("SEAL_RECEIPT_NOT_AUTHENTIC", "the seal receipt of %s does not carry this engine's proof for this "
+                      "commitment (written by someone else, or by an engine before v0.5)" % order)
     if test_mode() and not fc.get("repo"):
         return order, c, want, "skipped (test mode)"
     repo, pr, cid = fc.get("repo"), fc.get("pr"), fc.get("freeze_comment_id")
@@ -1278,8 +1440,9 @@ def release_gate(ctx, job):
     com = github_api("GET", "/repos/%s/issues/comments/%d" % (repo, cid))
     login = str((com.get("user") or {}).get("login", "")).lower()
     body = com.get("body") or ""
+    line = freeze_line(order, c["P"], repo, pr, want)
     if login not in authors or not str(com.get("issue_url", "")).endswith("/issues/%d" % pr) \
-            or want not in body or "frozen" not in body.lower():
+            or line not in [l.strip() for l in body.splitlines()]:
         raise blocked("FREEZE_COMMENT_INVALID", "comment %s is not a freeze of %s on %s#%d by an allowed account" % (cid, want, repo, pr))
     return order, c, want, "PR %s#%d head %s, freeze comment %d by %s" % (repo, pr, want[:12], cid, login)
 
@@ -1307,7 +1470,7 @@ def h_release(ctx, job, claim, wd, ex):
                 files["released/%s/%s" % (order, m.name)] = tar.extractfile(m).read()
     return {"result": {"order": order, "P": c["P"], "E": c["E"], "frozen_head_sha": want, "p_check": True,
                        "freeze_check": gh, "released_to": "released/%s/" % order, "files_count": len(files)},
-            "files": files, "regate": True}
+            "files": files, "regate": (order, c["P"], c["E"], want)}
 
 
 HANDLERS = {"codex_review_request": h_codex_review, "ping": h_ping, "analysis_task": h_analysis, "document_review_request": h_review,
@@ -1316,11 +1479,13 @@ HANDLERS = {"codex_review_request": h_codex_review, "ping": h_ping, "analysis_ta
 
 
 # ---------------------------------------------------------------- run loop
-def process(ctx, ex, job, claim):
+def process(ctx, ex, job, claim, gate=None):
     """Execute one claimed job in a fresh temp workdir and publish its outcome (fenced)."""
     rid, n, typ = job["id"], claim["attempt"], job["type"]
+    _wave.gate = gate if typ in EXECUTOR_TYPES else None
+    _wave.arrived = False
     started, out, status, diag, final = now(), {}, "done", None, True
-    wd = tempfile.mkdtemp(prefix="gee-job-")
+    wd = work_dir("gee-job-")
     try:
         if test_mode() and n in (job.get("test_hooks") or {}).get("fail_on_attempts", []):
             raise ExecError("TEST_HOOK_FAIL", "test hook: forced failure on attempt %d" % n)
@@ -1337,6 +1502,10 @@ def process(ctx, ex, job, claim):
         status, final = "error", False
         diag = {"code": "ENGINE_EXCEPTION", "message": type(e).__name__, "exit_code": None, "log_tail": None}
     finally:
+        gate = getattr(_wave, "gate", None)
+        if gate and not getattr(_wave, "arrived", False):
+            _wave.arrived = True
+            gate.arrive(None)
         remove_tree(wd)
     finished = now()
     run_s = round((finished - started).total_seconds(), 3)
@@ -1351,9 +1520,13 @@ def process(ctx, ex, job, claim):
         files, st_status, st_diag, result = out.get("files") or {}, status, diag, out.get("result")
         if out.get("regate"):   # a release is re-checked inside the same transaction that publishes it
             try:
-                release_gate(ctx, job)
+                o2, c2, w2, _ = release_gate(ctx, job)
+                if (o2, c2.get("P"), c2.get("E"), w2) != tuple(out["regate"]):
+                    raise blocked("RELEASE_STATE_CHANGED", "the commitment or frozen head changed between the release "
+                                  "check and publication; nothing released")
             except JobFinal as e:
                 files, st_status, st_diag, result = {}, e.status, e.diag, None
+            out["_published_status"] = st_status
         arts = list(out.get("artifacts") or [])
         for rel, data in sorted(files.items()):
             ctx.write(rel, data)
@@ -1372,7 +1545,8 @@ def process(ctx, ex, job, claim):
         else:
             ctx.write_json("attempts/%s.a%d.json" % (rid, n),
                        {"id": rid, "attempt": n, "worker_id": ctx.worker_id, "outcome": status, "diagnostic": diag})
-        line = {"time": ts(finished), "id": rid, "type": typ, "attempt": n, "executor": ex_name, "status": status,
+        line = {"time": ts(finished), "id": rid, "type": typ, "attempt": n, "executor": ex_name,
+                "status": out.get("_published_status", status),
                 "run_s": run_s, "tokens": out.get("usage")}
         ctx.write("ledger/usage.jsonl", (json.dumps(line, sort_keys=True) + "\n").encode(), append=True)
         write_inbox(ctx)
@@ -1381,6 +1555,8 @@ def process(ctx, ex, job, claim):
     if not ctx.mutate(fn, "gee: %s %s a%d %s" % ("receipt" if final else "attempt", rid, n, status)):
         log("%s attempt %d superseded; result discarded (receipts are write-once)" % (rid, n))
         entry.update(status="superseded", code=None)
+    elif out.get("_published_status") and out["_published_status"] != status:
+        entry.update(status=out["_published_status"])
     return entry
 
 
@@ -1405,8 +1581,10 @@ def run_engine(queue, worker_id=None, run_id=None, max_parallel=2, executor="aut
         if claimed:
             waves += 1
             log("wave %d: %s" % (waves, ", ".join("%s a%d" % (j["id"], c["attempt"]) for j, c in claimed)))
+            n_codex = sum(1 for j, _ in claimed if j["type"] in EXECUTOR_TYPES)
+            gate = WaveGate(n_codex, worker_user()) if uses_codex and worker_user() and n_codex else None
             with ThreadPoolExecutor(max_workers=len(claimed)) as pool:
-                jobs += list(pool.map(lambda jc: process(ctx, ex, *jc), claimed))
+                jobs += list(pool.map(lambda jc: process(ctx, ex, *jc, gate=gate), claimed))
         if not drain or (not claimed and not house):
             break
     counts = {}

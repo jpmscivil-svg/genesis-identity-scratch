@@ -9,6 +9,23 @@ permissions:
   issues: write
   pull-requests: write
 jobs:
+  runner-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ github.ref_name }}" }
+      - name: v0.5 gee-ci.sh check mode on a fresh runner (no secrets exist here)
+        env: { MODE: check, GEE_QUEUE_REPO: x/y, GEE_QUEUE_BRANCH: b }
+        run: bash genesis-engine/engine/gee-ci.sh
+      - name: v0.5 codex argument parsing (no sign-in, so a 401 is the expected answer)
+        run: |
+          printf '\x89PNG\r\n\x1a\n' > /tmp/a.png
+          out="$(/opt/gee-codex/bin/codex exec --json --skip-git-repo-check -i /tmp/a.png -- "Say hi" </dev/null 2>&1 || true)"
+          echo "$out" | tail -3 | cut -c1-200
+          echo "$out" | grep -qi "no prompt provided" && { echo "FAIL prompt swallowed"; exit 1; } || echo "PASS prompt survives -i when placed after --"
+          echo "=== mcp list as worker (format record)"
+          sudo -n -u gee-worker -H env -i PATH="/opt/gee-codex/bin:$(dirname "$(command -v node)"):/usr/bin:/bin" HOME=/home/gee-worker CODEX_HOME=/home/gee-worker/.codex /opt/gee-codex/bin/codex mcp list 2>&1 | head -5
   probe:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

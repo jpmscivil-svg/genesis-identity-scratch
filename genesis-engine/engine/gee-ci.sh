@@ -17,15 +17,30 @@ WH="/home/$W/.codex"
 say() { echo "[gee-ci $(date -u +%H:%M:%SZ)] $*"; }
 fail() { echo "::error::$*"; say "FAILED: $*"; exit 1; }
 
-[ -n "${ENGINE_TOKEN:-}" ] || fail "ENGINE_TOKEN secret is missing in $ENGINE_REPO (step 2 of the setup)."
+# Secrets move into unexported shell variables at once: no child process (git, gh, npm, codex, sudo) inherits
+# them. Each command that needs one gets exactly that one, explicitly.
+S_ENGINE="${ENGINE_TOKEN:-}"; S_AUTH="${CODEX_AUTH_JSON:-}"; S_SEAL="${SEAL_MASTER_KEY:-}"; S_REVIEW="${REVIEW_TOKEN:-}"
+unset ENGINE_TOKEN CODEX_AUTH_JSON SEAL_MASTER_KEY REVIEW_TOKEN GH_TOKEN GITHUB_TOKEN
+BASEPATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+NODE_DIR="$(dirname "$(command -v node)")"
+clean() { env -i PATH="$BASEPATH:$NODE_DIR" HOME="$HOME" LANG=C.UTF-8 GIT_TERMINAL_PROMPT=0 "$@"; }
+ghx() { env -i PATH="$PATH" HOME="$HOME" GH_TOKEN="$S_ENGINE" gh "$@"; }
+gitauth() { # git with the queue credential in its own environment only
+  env -i PATH="$BASEPATH" HOME="$HOME" GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+    GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$S_ENGINE" | base64 -w0)" git "$@"; }
+
+[ -n "$S_ENGINE" ] || [ "$MODE" = "check" ] || fail "ENGINE_TOKEN secret is missing in $ENGINE_REPO (step 2 of the setup)."
 
 say "mode=$MODE engine_repo=$ENGINE_REPO queue=$QUEUE_REPO@$QUEUE_BRANCH"
-id "$W" >/dev/null 2>&1 || sudo useradd -m -s /bin/bash "$W"
 C=gee-calib   # runs generated calibration tests: no network, no Codex sign-in, separate from the worker
-id "$C" >/dev/null 2>&1 || sudo useradd -m -s /bin/bash "$C"
-for u in "$W" "$C"; do
-  if sudo -n -u "$u" sudo -n true 2>/dev/null; then fail "account $u has sudo rights; refusing to continue"; fi
+for u in "$W" "$C"; do   # wall accounts are created fresh on this throw-away runner, never reused
+  id "$u" >/dev/null 2>&1 && fail "account $u already exists on this runner; refusing to reuse it"
+  sudo useradd -m -U -s /usr/sbin/nologin "$u"
+  uid="$(id -u "$u")"; [ "$uid" -ge 1000 ] && [ "$uid" != "$(id -u)" ] || fail "account $u got an unexpected uid $uid"
+  sudo -n -l -U "$u" 2>&1 | grep -q "not allowed to run sudo" || fail "account $u has sudo rules; refusing to continue"
 done
+[ "$(id -u "$W")" != "$(id -u "$C")" ] || fail "wall accounts share a uid"
 sudo chmod 700 "/home/$W" "/home/$C"
 command -v runuser >/dev/null && command -v unshare >/dev/null || fail "runuser/unshare missing on this runner"
 # Ubuntu 24.04 runners block unprivileged user namespaces by default, which stops Codex's own sandbox
@@ -34,45 +49,83 @@ command -v runuser >/dev/null && command -v unshare >/dev/null || fail "runuser/
 sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0 >/dev/null 2>&1 || say "note: could not relax the user-namespace restriction"
 # Install with a normal umask: this script runs with umask 077, and files installed that way would be
 # unreadable by the worker account ("Permission denied" when the worker starts codex).
-command -v codex >/dev/null 2>&1 || (umask 022; npm install -g "@openai/codex@$CODEX_VERSION" >/dev/null 2>&1 || sudo npm install -g "@openai/codex@$CODEX_VERSION" >/dev/null)
-say "codex: $(codex --version 2>&1 | head -1)"
-sudo -n -u "$W" -H env -i PATH="$PATH" HOME="/home/$W" codex --version >/dev/null 2>&1 || fail "the worker account cannot start codex (file permissions); nothing was attempted"
+# Codex is always installed fresh at the pinned version into a root-owned prefix and run by absolute path;
+# whatever `codex` the runner image has on PATH is never used.
+CX=/opt/gee-codex
+sudo rm -rf "$CX"; (umask 022; sudo env -i PATH="$BASEPATH:$NODE_DIR" HOME=/root npm install -g --prefix "$CX" "@openai/codex@$CODEX_VERSION" >/dev/null 2>&1) || fail "could not install codex $CODEX_VERSION"
+CODEX="$CX/bin/codex"
+WPATH="$CX/bin:$NODE_DIR:/usr/bin:/bin"
+v="$(clean "$CODEX" --version 2>&1 | head -1)"
+case "$v" in *" $CODEX_VERSION"*) say "codex: $v (installed at $CX)";; *) fail "installed codex reports '$v', expected $CODEX_VERSION";; esac
+sudo -n -u "$W" -H env -i PATH="$WPATH" HOME="/home/$W" "$CODEX" --version >/dev/null 2>&1 || fail "the worker account cannot start codex (file permissions); nothing was attempted"
 say "worker account can start codex"
+DISABLED="apps plugins remote_plugin plugin_sharing computer_use browser_use browser_use_external browser_use_full_cdp_access in_app_browser in_app_local_automation image_generation hooks multi_agent goals tool_suggest skill_mcp_dependency_install daemon_auto_start daemon_updates"
+DFLAGS=""; for f in $DISABLED; do DFLAGS="$DFLAGS --disable $f"; done
 sudo -u "$W" -H mkdir -p "$WH"
 { printf 'cli_auth_credentials_store = "file"\n\n[features]\n'
-  for f in apps plugins remote_plugin plugin_sharing computer_use browser_use browser_use_external browser_use_full_cdp_access in_app_browser in_app_local_automation image_generation hooks multi_agent goals tool_suggest skill_mcp_dependency_install daemon_auto_start daemon_updates; do printf '%s = false\n' "$f"; done
+  for f in $DISABLED; do printf '%s = false\n' "$f"; done
 } | sudo -u "$W" -H tee "$WH/config.toml" >/dev/null
 # The worker signs in with the founder's ChatGPT account; its connected apps (GitHub, Gmail, Drive...) must
 # never be reachable. Refuse to run unless Codex itself reports them off under the worker's own config.
-feat="$(sudo -n -u "$W" -H env -i PATH="$PATH" HOME="/home/$W" CODEX_HOME="$WH" codex features list 2>&1 || true)"
-for f in apps plugins computer_use browser_use; do
-  echo "$feat" | grep -Eq "^$f[[:space:]].*false[[:space:]]*$" || fail "Codex feature '$f' is not switched off for the worker; refusing to run"
+wcodex() { sudo -n -u "$W" -H env -i PATH="$WPATH" HOME="/home/$W" CODEX_HOME="$WH" LANG=C.UTF-8 "$@"; }
+# Every one of the switched-off features must read false under the worker's own account and config, with the
+# exact binary and flags the engine uses; a failing or unreadable listing stops the run.
+feat="$(wcodex "$CODEX" $DFLAGS features list 2>&1)" || fail "codex features list failed for the worker; refusing to run"
+for f in $DISABLED; do
+  if echo "$feat" | grep -Eq "^$f[[:space:]]"; then
+    echo "$feat" | grep -Eq "^$f[[:space:]].*false[[:space:]]*$" || fail "Codex feature '$f' is not switched off for the worker; refusing to run"
+  fi
 done
-say "Codex connected apps, plugins, browser and computer use are switched off for the worker"
-wcodex() { sudo -n -u "$W" -H env -i PATH="$PATH" HOME="/home/$W" CODEX_HOME="$WH" LANG=C.UTF-8 "$@"; }
-auth_sha() { sudo cat "$WH/auth.json" 2>/dev/null | sha256sum | cut -d' ' -f1; }
+for f in apps plugins computer_use browser_use; do
+  echo "$feat" | grep -Eq "^$f[[:space:]].*false[[:space:]]*$" || fail "Codex feature '$f' is missing from the listing; refusing to run"
+done
+mcp="$(wcodex "$CODEX" $DFLAGS mcp list 2>&1)" || fail "codex mcp list failed for the worker; refusing to run"
+echo "$mcp" | grep -qi "no mcp servers" || fail "the worker has MCP servers configured; refusing to run"
+say "Codex connected apps, plugins, browser, computer use and MCP servers are off for the worker ($(echo "$DISABLED" | wc -w) features checked)"
+if [ "$MODE" = "check" ]; then say "CHECK COMPLETE (accounts, pinned codex, switched-off features, no MCP servers); no secrets used"; exit 0; fi
+quiesce() { # no worker process may exist before the runner touches the worker's files
+  for _ in $(seq 40); do sudo pkill -KILL -u "$W" || true; sudo pgrep -u "$W" >/dev/null || return 0; sleep 0.25; done
+  fail "worker processes survived teardown"; }
+read_auth() { # bounded, no-follow, regular-file read of the worker's sign-in file, validated; prints it
+  sudo env -i PATH="$BASEPATH" python3 -I - "$WH/auth.json" "$(id -u "$W")" <<'PY'
+import json, os, stat, sys
+path, uid = sys.argv[1], int(sys.argv[2])
+parts = path.split("/")
+for i in range(2, len(parts)):   # no symlink anywhere on the path
+    if os.path.islink("/".join(parts[:i])):
+        sys.exit("symlink in path")
+fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+st = os.fstat(fd)
+if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_size > 65536:
+    sys.exit("not the worker's regular sign-in file")
+data = os.read(fd, 65537)
+j = json.loads(data)
+if not isinstance(j, dict) or not isinstance(j.get("tokens"), dict) or j.get("OPENAI_API_KEY"):
+    sys.exit("not a ChatGPT-plan sign-in file")
+sys.stdout.buffer.write(data)
+PY
+}
+auth_sha() { quiesce; read_auth 2>/dev/null | sha256sum | cut -d' ' -f1; }
 put_secret() { # name repo  (value on stdin)
-  GH_TOKEN="$ENGINE_TOKEN" gh secret set "$1" -R "$2" >/dev/null || fail "could not store secret $1 in $2 (does ENGINE_TOKEN have 'Secrets: read and write' on it?)"; say "secret $1 stored in $2"; }
+  ghx secret set "$1" -R "$2" >/dev/null || fail "could not store secret $1 in $2 (does ENGINE_TOKEN have 'Secrets: read and write' on it?)"; say "secret $1 stored in $2"; }
 restore_auth() {
-  [ -n "${CODEX_AUTH_JSON:-}" ] || return 1
-  printf '%s' "$CODEX_AUTH_JSON" | sudo -u "$W" -H tee "$WH/auth.json" >/dev/null
+  [ -n "$S_AUTH" ] || return 1
+  printf '%s' "$S_AUTH" | sudo -u "$W" -H tee "$WH/auth.json" >/dev/null
   sudo chmod 600 "$WH/auth.json"; }
 save_auth_if_changed() { # $1 = sha before
-  local now; now="$(auth_sha)"
-  if sudo test -s "$WH/auth.json" && [ "$now" != "$1" ]; then sudo cat "$WH/auth.json" | put_secret CODEX_AUTH_JSON "$ENGINE_REPO"; say "refreshed sign-in written back"; fi; }
-githdr() {
-  export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
-  GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$ENGINE_TOKEN" | base64 -w0)"; export GIT_CONFIG_VALUE_0; }
+  local now data; quiesce; data="$(read_auth)" || { say "WARNING: sign-in file failed validation; not written back"; return 0; }
+  now="$(printf '%s' "$data" | sha256sum | cut -d' ' -f1)"
+  if [ "$now" != "$1" ]; then printf '%s' "$data" | put_secret CODEX_AUTH_JSON "$ENGINE_REPO"; say "refreshed sign-in written back"; fi; }
 smoke() {
-  local d out; d="$(mktemp -d)"; chmod 777 "$d"; out="$d/last.txt"
-  if (cd "$d" && wcodex timeout --signal=KILL 180 codex exec --json --skip-git-repo-check --ephemeral --sandbox read-only -C "$d" -o "$out" "Reply with exactly: PONG smoke" </dev/null >"$d/log.jsonl" 2>"$d/err.txt"); then
-    say "SMOKE TEST: OpenAI answered: $(sudo head -c 60 "$out" 2>/dev/null | tr -d '\n')"
-    say "usage events: $(grep -c '"turn.completed"' "$d/log.jsonl" || true)"
+  local d out; d="$(sudo -u "$W" -H mktemp -d)"; out="$d/last.txt"
+  if (wcodex timeout --signal=KILL 180 "$CODEX" $DFLAGS exec --json --skip-git-repo-check --ephemeral --sandbox read-only -C "$d" -o "$out" -- "Reply with exactly: PONG smoke" </dev/null >"/tmp/gee-smoke.jsonl" 2>"/tmp/gee-smoke.err"); then
+    say "SMOKE TEST: OpenAI answered: $(wcodex head -c 60 "$out" 2>/dev/null | tr -d '\n')"
+    say "usage events: $(grep -c '"turn.completed"' /tmp/gee-smoke.jsonl || true)"
   else
-    say "SMOKE TEST FAILED. Last error lines (no secrets):"; grep -h '"error"' "$d/log.jsonl" | tail -2 | cut -c1-300 || true; tail -2 "$d/err.txt" | cut -c1-300 || true
-    sudo rm -rf "$d"; return 1
+    say "SMOKE TEST FAILED. Last error lines (no secrets):"; grep -h '"error"' /tmp/gee-smoke.jsonl | tail -2 | cut -c1-300 || true; tail -2 /tmp/gee-smoke.err | cut -c1-300 || true
+    quiesce; sudo rm -rf "$d"; return 1
   fi
-  sudo rm -rf "$d"; }
+  quiesce; sudo rm -rf "$d"; }
 
 if [ "$MODE" = "setup" ]; then
   before="none"
@@ -80,19 +133,18 @@ if [ "$MODE" = "setup" ]; then
   else
     say "No Codex sign-in stored yet. Starting sign-in by code."
     say ">>> Below, the Codex tool prints a web address and a one-time code. Open the address on your phone, sign in to ChatGPT, enter the code. This job waits up to 15 minutes. <<<"
-    wcodex timeout "${GEE_LOGIN_TIMEOUT:-900}" codex login --device-auth </dev/null || fail "sign-in by code did not complete (not approved in time, or device-code sign-in is switched off for this ChatGPT account)."
-    sudo test -s "$WH/auth.json" || fail "sign-in finished but no credential file was written."
-    sudo grep -q '"refresh_token"' "$WH/auth.json" || say "WARNING: the sign-in file has no refresh token; it may stop working after some days"
-    if sudo grep -Eq '"OPENAI_API_KEY"[[:space:]]*:[[:space:]]*"' "$WH/auth.json"; then fail "this is an API-key sign-in (billed), not a ChatGPT-plan sign-in; nothing saved."; fi
-    sudo cat "$WH/auth.json" | put_secret CODEX_AUTH_JSON "$ENGINE_REPO"; before="$(auth_sha)"
+    wcodex timeout "${GEE_LOGIN_TIMEOUT:-900}" "$CODEX" login --device-auth </dev/null || fail "sign-in by code did not complete (not approved in time, or device-code sign-in is switched off for this ChatGPT account)."
+    quiesce; data="$(read_auth)" || fail "sign-in finished but the credential file is missing, or is an API-key (billed) sign-in; nothing saved."
+    printf '%s' "$data" | grep -q '"refresh_token"' || say "WARNING: the sign-in file has no refresh token; it may stop working after some days"
+    printf '%s' "$data" | put_secret CODEX_AUTH_JSON "$ENGINE_REPO"; before="$(auth_sha)"
   fi
-  if [ -z "${SEAL_MASTER_KEY:-}" ]; then openssl rand -hex 32 | put_secret SEAL_MASTER_KEY "$ENGINE_REPO"; else say "sealing master key already stored; keeping it"; fi
-  githdr; git ls-remote --exit-code "https://github.com/$QUEUE_REPO" "refs/heads/$QUEUE_BRANCH" >/dev/null 2>&1 && say "queue branch reachable" || say "WARNING: cannot read $QUEUE_REPO@$QUEUE_BRANCH with ENGINE_TOKEN (needs 'Contents: read and write' on $QUEUE_REPO)"
+  if [ -z "$S_SEAL" ]; then clean openssl rand -hex 32 | put_secret SEAL_MASTER_KEY "$ENGINE_REPO"; else say "sealing master key already stored; keeping it"; fi
+  gitauth ls-remote --exit-code "https://github.com/$QUEUE_REPO" "refs/heads/$QUEUE_BRANCH" >/dev/null 2>&1 && say "queue branch reachable" || say "WARNING: cannot read $QUEUE_REPO@$QUEUE_BRANCH with ENGINE_TOKEN (needs 'Contents: read and write' on $QUEUE_REPO)"
   smoke || { save_auth_if_changed "$before"; fail "setup stored the secrets but the OpenAI smoke test failed"; }
   save_auth_if_changed "$before"
   sudo rm -f "$WH/auth.json"
-  pr="$(GH_TOKEN="$ENGINE_TOKEN" gh api "repos/$QUEUE_REPO/pulls?head=${QUEUE_REPO%%/*}:${QUEUE_BRANCH}&state=open" --jq '.[0].number // empty' 2>/dev/null || true)"
-  if [ -n "$pr" ]; then GH_TOKEN="$ENGINE_TOKEN" gh api "repos/$QUEUE_REPO/issues/$pr/comments" -f body="genesis-engine setup complete: sign-in stored, sealing key stored, OpenAI smoke test passed (engine run ${GITHUB_RUN_ID:-0})." --silent && say "told the queue channel that setup is complete" || say "WARNING: could not comment on the queue pull request (needs 'Issues: read and write' on $QUEUE_REPO)"; fi
+  pr="$(printf '%s' "${GEE_CHANNEL_PR:-}" | tr -cd '0-9')"
+  if [ -n "$pr" ]; then ghx api "repos/$QUEUE_REPO/issues/$pr/comments" -f body="genesis-engine setup complete: sign-in stored, sealing key stored, OpenAI smoke test passed (engine run ${GITHUB_RUN_ID:-0})." --silent && say "told the queue channel that setup is complete" || say "WARNING: could not comment on the queue pull request (needs 'Issues: read and write' on $QUEUE_REPO)"; fi
   say "SETUP COMPLETE. Nothing else is needed from the founder."
   exit 0
 fi
@@ -100,27 +152,30 @@ fi
 # ---- run mode ----
 restore_auth || fail "no Codex sign-in stored; run this workflow once with mode=setup"
 before="$(auth_sha)"
-[ -n "${SEAL_MASTER_KEY:-}" ] || say "note: no sealing key; seal and release jobs will be reported as blocked"
+[ -n "$S_SEAL" ] || say "note: no sealing key; seal and release jobs will be reported as blocked"
 work="$(mktemp -d)"; chmod 700 "$work"
-githdr   # token reaches git through the environment, never through a command line (command lines are world-readable)
-git clone -q --branch "$QUEUE_BRANCH" "https://github.com/$QUEUE_REPO" "$work/q" || fail "cannot clone the queue"
-printf '[http "https://github.com/"]\n\textraheader = %s\n' "$GIT_CONFIG_VALUE_0" >> "$work/q/.git/config"
-unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+# token reaches git through that one command's environment, never through a command line (world-readable)
+gitauth clone -q --branch "$QUEUE_BRANCH" "https://github.com/$QUEUE_REPO" "$work/q" || fail "cannot clone the queue"
+printf '[http "https://github.com/"]\n\textraheader = AUTHORIZATION: basic %s\n' "$(printf 'x-access-token:%s' "$S_ENGINE" | base64 -w0)" >> "$work/q/.git/config"
 git -C "$work/q" config user.name "genesis-engine[bot]"; git -C "$work/q" config user.email "genesis-engine@users.noreply.github.com"
-export GEE_WORKER_USER="$W" GEE_CALIB_USER="$C" GEE_WORKER_CODEX_HOME="$WH" GEE_WORKER_PATH="$PATH"
+export GEE_WORKER_USER="$W" GEE_CALIB_USER="$C" GEE_WORKER_CODEX_HOME="$WH" GEE_WORKER_PATH="$WPATH" GEE_CODEX_BIN="$CODEX"
 export GEE_FREEZE_AUTHORS="${GEE_FREEZE_AUTHORS:-}"   # set in the founder's workflow; empty = releases refused
 export GEE_REVIEW_REPOS="${GEE_REVIEW_REPOS:-}"
 export GEE_CUSTODY="founder-only repository secret in $ENGINE_REPO; Claude has no access to that repository"
 rc=0
-python3 "$HERE/gee.py" run --queue "$work/q/$QUEUE_DIR" --executor codex --max-parallel "${GEE_PARALLEL:-2}" --drain \
+SEAL_MASTER_KEY="$S_SEAL" REVIEW_TOKEN="$S_REVIEW" python3 -I "$HERE/gee.py" run --queue "$work/q/$QUEUE_DIR" --executor codex --max-parallel "${GEE_PARALLEL:-2}" --drain \
   --branch "$QUEUE_BRANCH" --worker-id "gha-${GITHUB_RUN_ID:-0}-${GITHUB_RUN_ATTEMPT:-0}" --run-id "${GITHUB_RUN_ID:-0}" || rc=$?
 save_auth_if_changed "$before" || true
 sudo rm -f "$WH/auth.json"
 # Receipt comment on the queue pull request (this is what wakes the Claude thread). Built from git, not memory.
-git -C "$work/q" fetch -q origin "$QUEUE_BRANCH" && git -C "$work/q" reset -q --hard "origin/$QUEUE_BRANCH" || true
-RUN="${GITHUB_RUN_ID:-0}" RC="$rc" python3 - "$work/q/$QUEUE_DIR" > "$work/comment.md" <<'PY' || true
-import glob, json, os, sys
+clean git -C "$work/q" fetch -q origin "$QUEUE_BRANCH" && clean git -C "$work/q" reset -q --hard "origin/$QUEUE_BRANCH" || true
+RUN="${GITHUB_RUN_ID:-0}" RC="$rc" clean env RUN="${GITHUB_RUN_ID:-0}" RC="$rc" python3 -I - "$work/q/$QUEUE_DIR" > "$work/comment.md" <<'PY' || true
+import glob, json, os, re, sys
 run, n = os.environ["RUN"], 0
+# Queue files are written by agents too: only validated, engine-shaped values reach the comment.
+ok = lambda v, rx: str(v) if v is not None and re.fullmatch(rx, str(v)) else "?"
+ID, TYP, ST = r"Q\d{8}T\d{6}Z-[0-9a-f]{4}|Q\d{4}", r"[a-z_]{1,40}", r"done|failed|blocked|timeout|error|superseded"
+NUM, CODE, WK = r"\d{1,9}(\.\d{1,3})?", r"[A-Z0-9_]{1,60}", r"codex|stub|none|custom"
 print("genesis-engine receipt\n")
 for f in sorted(glob.glob(os.path.join(sys.argv[1], "receipts", "*.json"))):
     try:
@@ -132,16 +187,18 @@ for f in sorted(glob.glob(os.path.join(sys.argv[1], "receipts", "*.json"))):
     n += 1
     code = (j.get("diagnostic") or {}).get("code")
     u = j.get("usage") or {}
+    if not isinstance(u, dict):
+        u = {}
     print("- `%s` %s: **%s** (attempt %s, worker %s, %s s, tokens in/out %s/%s)%s" % (
-        j.get("id"), j.get("type"), j.get("status"), j.get("attempt"), j.get("executor"), j.get("run_s"),
-        u.get("input_tokens"), u.get("output_tokens"), " code `%s`" % code if code else ""))
+        ok(j.get("id"), ID), ok(j.get("type"), TYP), ok(j.get("status"), ST), ok(j.get("attempt"), NUM),
+        ok(j.get("executor"), WK), ok(j.get("run_s"), NUM), ok(u.get("input_tokens"), NUM), ok(u.get("output_tokens"), NUM),
+        " code `%s`" % ok(code, CODE) if code else ""))
 if not n:
     print("- no job finished in this run")
 print("\nengine run %s, exit code %s" % (run, os.environ["RC"]))
 PY
-pr="$(tr -cd '0-9' < "$work/q/$QUEUE_DIR/CHANNEL_PR" 2>/dev/null || true)"   # queue says where to report
-[ -n "$pr" ] || pr="$(GH_TOKEN="$ENGINE_TOKEN" gh api "repos/$QUEUE_REPO/pulls?head=${QUEUE_REPO%%/*}:${QUEUE_BRANCH}&state=open" --jq '.[0].number // empty' 2>/dev/null || true)"
-if [ -n "$pr" ] && [ -s "$work/comment.md" ]; then GH_TOKEN="$ENGINE_TOKEN" gh api "repos/$QUEUE_REPO/issues/$pr/comments" -F body=@"$work/comment.md" --silent && say "receipt comment posted on pull request $pr" || say "WARNING: could not post the receipt comment"; fi
+pr="$(printf '%s' "${GEE_CHANNEL_PR:-}" | tr -cd '0-9')"   # set in the founder's workflow, never read from the queue
+if [ -n "$pr" ] && [ -s "$work/comment.md" ]; then ghx api "repos/$QUEUE_REPO/issues/$pr/comments" -F body=@"$work/comment.md" --silent && say "receipt comment posted on pull request $pr" || say "WARNING: could not post the receipt comment"; fi
 rm -rf "$work"
 say "engine exit code $rc"
 exit "$rc"
