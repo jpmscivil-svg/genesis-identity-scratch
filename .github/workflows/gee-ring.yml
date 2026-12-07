@@ -17,5 +17,5 @@ jobs:
           GH_TOKEN: ${{ secrets.GEE_DOORBELL_TOKEN }}
         run: |
           if [ -z "$GH_TOKEN" ]; then echo "::error::GEE_DOORBELL_TOKEN is not set in this repository yet"; exit 1; fi
-          gh api -X POST repos/jpmscivil-svg/genesis-engine/actions/workflows/engine-v7.yml/dispatches -f ref=main -f "inputs[mode]=run"
+          gh api -X POST repos/jpmscivil-svg/genesis-engine/actions/workflows/engine-v6.yml/dispatches -f ref=main -f "inputs[mode]=run"
           echo "engine asked to run at $(date -u +%FT%TZ)"
