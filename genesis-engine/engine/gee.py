@@ -21,7 +21,7 @@ ORDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 CIPHER = "openssl aes-256-cbc pbkdf2 iter 200000 md sha256"
 SCRUBBED_ENV = ("SEAL_MASTER_KEY", "REVIEW_TOKEN", "GEE_PASS", "GH_TOKEN", "GITHUB_TOKEN", "ENGINE_TOKEN", "DOORBELL_TOKEN",
                 "CODEX_AUTH_JSON", "QUEUE_TOKEN")
-ENGINE_VERSION = "gee 0.6"
+ENGINE_VERSION = "gee 0.6.1"
 # The worker signs in with the founder's ChatGPT account. Codex then offers that account's connected apps
 # (GitHub incl. review/merge, Gmail, Drive, ...) and other agentic surfaces. None of that may reach a worker:
 # every one is switched off on each call, and a run whose log shows any app/MCP tool call is discarded.
@@ -872,7 +872,16 @@ def _strict_json(data):
 
     def no_const(x):
         raise ValueError("non-standard number %s" % x)
-    return json.loads(data.decode("utf-8"), object_pairs_hook=pairs, parse_constant=no_const)
+
+    def finite(x):
+        v = float(x)
+        if v != v or v in (float("inf"), float("-inf")):
+            raise ValueError("number out of range")
+        return v
+    text = data.decode("utf-8")
+    if re.search(r"\\u[dD][89abAB][0-9a-fA-F]{2}(?!\\u[dD][c-fC-F])|(?<!\\u[dD][89abAB][0-9a-fA-F]{2})\\u[dD][c-fC-F][0-9a-fA-F]{2}", text):
+        raise ValueError("lone surrogate escape")
+    return json.loads(text, object_pairs_hook=pairs, parse_constant=no_const, parse_float=finite)
 
 
 def check_scenarios(bundle, names, contract):
@@ -880,7 +889,7 @@ def check_scenarios(bundle, names, contract):
     the contract, every file a strict JSON object (UTF-8, no duplicate keys, no NaN) with the required keys and,
     if an id key is named, a unique non-empty string id. Says nothing about whether the expectations are right:
     the observer's reference run after release binds (E1 condition 2)."""
-    bad = [n for n in names if not SCENARIO_NAME_RE.match(n)]
+    bad = [n for n in names if not SCENARIO_NAME_RE.fullmatch(n)]
     if bad:
         raise ExecError("BUNDLE_EXTRA_FILES", "scenarios mode allows only scenarios/<name>.json (%d other file(s))" % len(bad))
     if not contract["min_files"] <= len(names) <= contract["max_files"]:
@@ -898,7 +907,7 @@ def check_scenarios(bundle, names, contract):
         if not isinstance(obj, dict):
             problems["not an object"] = problems.get("not an object", 0) + 1
             continue
-        if any(k not in obj for k in contract["required_keys"]):
+        if any(obj.get(k) is None for k in contract["required_keys"]):
             problems["missing a required key"] = problems.get("missing a required key", 0) + 1
         if contract["id_key"]:
             v = obj.get(contract["id_key"])
@@ -951,6 +960,20 @@ def verbatim_binding(ctx, job, spec, inputs):
             raise blocked("NOT_VERBATIM", "the source request's %s (sha256 %s) is not an input of this job" % (field, want))
     if str(spec.get("sha256", "")).lower() != str(orig["spec"]["sha256"]).lower():
         raise blocked("NOT_VERBATIM", "spec sha256 differs from the source request's spec")
+    allowed = {src["sha256"].lower(), str(orig["spec"]["sha256"]).lower()}
+    if isinstance(orig.get("public_pack"), dict) and orig["public_pack"].get("sha256"):
+        allowed.add(str(orig["public_pack"]["sha256"]).lower())
+    if have != allowed or len(inputs) != len(allowed):
+        raise blocked("NOT_VERBATIM", "inputs must be exactly the source request, its spec and its public pack")
+    m = re.search(r"\bat least (\d{1,4})\b", str(orig.get("content")), re.I)
+    contract = job.get("bundle_contract") or {}
+    if m and not (isinstance(contract.get("min_files"), int) and contract["min_files"] >= int(m.group(1))):
+        raise blocked("NOT_VERBATIM", "bundle_contract.min_files is below the source request's 'at least %s'" % m.group(1))
+    sid = str(orig.get("id", ""))
+    if not re.fullmatch(r"Q\d{8}T\d{6}Z-[0-9a-f]{4}", sid) or not str(job.get("order", "")).lower().endswith("-" + sid[-4:]):
+        raise blocked("NOT_VERBATIM", "order must end with '-<last 4 characters of the source request id>'")
+    if job.get("depends_on") != orig.get("depends_on"):
+        raise blocked("NOT_VERBATIM", "depends_on must equal the source request's depends_on (its review)")
     return {"source_request_id": str(orig.get("id"))[:100], "source_request_sha256": src["sha256"].lower(),
             "spec_sha256": str(orig["spec"]["sha256"]).lower(),
             "public_pack_sha256": str((orig.get("public_pack") or {}).get("sha256") or "").lower() or None}
@@ -1552,6 +1575,9 @@ def h_seal(ctx, job, claim, wd, ex):
         raise blocked("INVALID_FIELDS", "seal_request needs spec {path, sha256}")
     if mode not in ("unittest", "scenarios"):
         raise blocked("INVALID_FIELDS", "seal_mode must be unittest or scenarios")
+    if mode == "unittest" and not test_mode() and "unittest" not in os.environ.get("GEE_SEAL_MODES", "").split(","):
+        raise blocked("SEAL_MODE_NOT_ALLOWED", "real seals must use seal_mode scenarios (bound to the observer's request); "
+                      "unittest seals need GEE_SEAL_MODES=unittest in the founder's workflow")
     binding, contract = None, None
     if mode == "scenarios":
         inputs = job.get("inputs")
@@ -1572,6 +1598,10 @@ def h_seal(ctx, job, claim, wd, ex):
     cpath, bpath = ctx.p("commitments", order + ".json"), ctx.p("bundles", order + "-bundle.enc")
     with ctx.lock:
         commitment = read_json(cpath) if os.path.exists(cpath) else None
+        ever = ctx.git("log", "--format=%H", "-1", "--", os.path.relpath(cpath, ctx.root), check=False).stdout.strip()
+    if commitment is None and ever:
+        raise blocked("ALREADY_SEALED", "order %s had a commitment earlier in the queue history (now missing); it is "
+                      "never re-sealed" % order)
     if commitment and not (isinstance(commitment.get("commit_mac"), str)
                            and hmac.compare_digest(commitment["commit_mac"], commit_mac(key, commitment))):
         raise blocked("COMMITMENT_NOT_AUTHENTIC", "commitments/%s.json was not written by this engine's sealing step "
@@ -1649,8 +1679,8 @@ def h_seal(ctx, job, claim, wd, ex):
 def commit_mac(key, c):
     msg = "gee-commit-v1|" + "|".join(str(c.get(k)) for k in ("order", "request_id", "request_sha256", "spec_sha256",
                                                                "P", "E", "nonce", "engine"))
-    if c.get("seal_mode", "unittest") != "unittest" or c.get("source"):   # v0.6 fields are covered too
-        msg += "|v06|%s|%s" % (c.get("seal_mode"), json.dumps(c.get("source"), sort_keys=True))
+    if c.get("seal_mode", "unittest") != "unittest" or c.get("source"):   # v0.6+: every recorded field is covered
+        msg += "|v061|" + json.dumps({k: v for k, v in c.items() if k != "commit_mac"}, sort_keys=True, separators=(",", ":"))
     return hmac.new(hashlib.sha256(("gee-commit-mac|" + key).encode()).digest(), msg.encode(), hashlib.sha256).hexdigest()
 
 
@@ -1901,6 +1931,9 @@ def run_engine(queue, worker_id=None, run_id=None, max_parallel=2, executor="aut
                 jobs += list(pool.map(lambda jc: process(ctx, ex, *jc, gate=gate), claimed))
             if gate and gate.error:
                 ctx.halt_codex = True
+        if any(j["type"] in EXCLUSIVE_TYPES for j, _ in claimed) and not test_mode():
+            log("a seal or release ran: this run stops so no later job shares the runner with its plaintext")
+            break
         if not drain or (not claimed and not house):
             break
     counts = {}

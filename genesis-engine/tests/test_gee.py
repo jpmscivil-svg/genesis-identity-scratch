@@ -844,23 +844,30 @@ class SealScenariosV06Test(Base):
     """v0.6: verbatim scenario seals (SB-1 E1 condition 1), plus the residual fixes."""
     CONTENT = "At least 3 sealed scenarios in the public driver's JSON schema covering K1-K2."
 
-    def _scen(self, order="C3B-TEST", content=None, instructions=None, spec_sha=None, n=None, contract=None):
+    def _scen(self, order="C3B-6EB1", content=None, instructions=None, spec_sha=None, n=None, contract=None,
+              src_deps=None, extra_input=False):
         spec_sha = spec_sha or hashlib.sha256(SPEC).hexdigest()
         pack = b"PK-fake-public-pack"
         orig = {"id": "Q20261207T153525Z-6eb1", "type": "seal_request", "content": content or self.CONTENT,
                 "spec": {"name": "s.md", "sha256": hashlib.sha256(SPEC).hexdigest()},
                 "public_pack": {"name": "p.zip", "sha256": hashlib.sha256(pack).hexdigest()}}
+        if src_deps is not None:
+            orig["depends_on"] = src_deps
         src = json.dumps(orig, indent=2).encode()
         ins = [{"path": "inputs/x/s.md", "sha256": hashlib.sha256(SPEC).hexdigest()},
                {"path": "inputs/x/p.zip", "sha256": hashlib.sha256(pack).hexdigest()},
                {"path": "inputs/x/src.json", "sha256": hashlib.sha256(src).hexdigest()}]
+        files = {"inputs/x/s.md": SPEC, "inputs/x/p.zip": pack, "inputs/x/src.json": src}
+        if extra_input:
+            ins.append({"path": "inputs/x/extra.txt", "sha256": hashlib.sha256(b"extra").hexdigest()})
+            files["inputs/x/extra.txt"] = b"extra"
         hooks = {"stub_scenarios": n} if n is not None else {}
         r = self.req("seal_request", order=order, seal_mode="scenarios", spec={"path": "inputs/x/s.md", "sha256": spec_sha},
                      inputs=ins, instructions=instructions if instructions is not None else (content or self.CONTENT),
                      source_request={"path": "inputs/x/src.json", "sha256": hashlib.sha256(src).hexdigest()},
                      bundle_contract=contract or {"min_files": 3, "required_keys": ["id", "expect"], "id_key": "id"},
                      max_attempts=1, **({"test_hooks": hooks} if hooks else {}))
-        rid = self.submit(r, files={"inputs/x/s.md": SPEC, "inputs/x/p.zip": pack, "inputs/x/src.json": src})
+        rid = self.submit(r, files=files)
         with mock.patch.dict(os.environ, {"SEAL_MASTER_KEY": KEY}):
             self.work(self.clone("sealer-%s-%d" % (order, self.n)))
         return rid
@@ -875,28 +882,62 @@ class SealScenariosV06Test(Base):
         self.assertTrue(res["retrieval_check"]["e_check"] and res["retrieval_check"]["p_check"])
         for k in ("codex_started_at", "codex_finished_at", "codex_version"):
             self.assertIn(k, res)
-        c = gee.read_json(os.path.join(self.rq, "commitments", "C3B-TEST.json"))
+        c = gee.read_json(os.path.join(self.rq, "commitments", "C3B-6EB1.json"))
         self.assertEqual(c["commit_mac"], gee.commit_mac(KEY, c))
         forged = dict(c, source=dict(c["source"], spec_sha256="0" * 64))
         self.assertNotEqual(gee.commit_mac(KEY, forged), c["commit_mac"])
+        for k in [k for k in c if k != "commit_mac"]:   # v0.6.1: every field (audit ones too) is under the MAC
+            self.assertNotEqual(gee.commit_mac(KEY, dict(c, **{k: "edited"})), c["commit_mac"], k)
         hay = subprocess.run(["git", "log", "-p", "--all", "--binary"], cwd=self.remote, capture_output=True).stdout
         self.assertNotIn(gee.STUB_MARKER.encode(), hay)
-        with open(os.path.join(self.rq, "bundles", "C3B-TEST-bundle.enc"), "rb") as f:
-            plain = gee.openssl_crypt(f.read(), gee.derive_passphrase(KEY, "C3B-TEST", c["nonce"]), decrypt=True)
+        with open(os.path.join(self.rq, "bundles", "C3B-6EB1-bundle.enc"), "rb") as f:
+            plain = gee.openssl_crypt(f.read(), gee.derive_passphrase(KEY, "C3B-6EB1", c["nonce"]), decrypt=True)
         self.assertIn(b"scenarios/s000.json", plain)
 
     def test_not_verbatim_refused(self):
-        rec = self.receipt(self._scen(order="C3B-NV", instructions="something else"))
+        rec = self.receipt(self._scen(order="C3B-NV-6eb1", instructions="something else"))
         self.assertEqual((rec["status"], rec["diagnostic"]["code"]), ("blocked", "NOT_VERBATIM"))
-        rec = self.receipt(self._scen(order="C3B-NV2", spec_sha="a" * 64))
+        rec = self.receipt(self._scen(order="C3B-NV2-6eb1", spec_sha="a" * 64))
         self.assertEqual(rec["status"], "blocked")
         self.assertIn(rec["diagnostic"]["code"], ("INVALID_FIELDS", "NOT_VERBATIM"))
-        self.assertFalse(os.path.exists(os.path.join(self.rq, "commitments", "C3B-NV.json")))
+        self.assertFalse(os.path.exists(os.path.join(self.rq, "commitments", "C3B-NV-6eb1.json")))
+
+    def test_binding_v061(self):
+        cases = [dict(order="C3B-0000"), dict(order="C3B-MIN-6eb1", contract={"min_files": 2, "required_keys": ["id"], "id_key": "id"}),
+                 dict(order="C3B-EXT-6eb1", extra_input=True),
+                 dict(order="C3B-DEP-6eb1", src_deps=["Q20261207T153525Z-eec1"])]
+        for kw in cases:
+            rec = self.receipt(self._scen(**kw))
+            self.assertEqual((rec["status"], rec["diagnostic"]["code"]), ("blocked", "NOT_VERBATIM"), kw)
+            self.assertFalse(os.path.exists(os.path.join(self.rq, "commitments", kw["order"] + ".json")))
+
+    def test_never_resealed_after_commitment_removed(self):
+        self.assertEqual(self.receipt(self._scen())["status"], "done")
+        sh("git", "pull", "-q", cwd=self.rq)
+        sh("git", "rm", "-q", "commitments/C3B-6EB1.json", "bundles/C3B-6EB1-bundle.enc", cwd=self.rq)
+        sh("git", "commit", "-q", "-m", "drop", cwd=self.rq)
+        sh("git", "push", "-q", cwd=self.rq)
+        rec = self.receipt(self._scen())
+        self.assertEqual((rec["status"], rec["diagnostic"]["code"]), ("blocked", "ALREADY_SEALED"))
+
+    def test_strict_json_v061(self):
+        for bad in (b'{"id":"a","x":1e999}', b'{"id":"a","x":Infinity}', b'{"id":"\\ud800"}', b'{"id":"a","x":-Infinity}'):
+            with self.assertRaises(ValueError, msg=bad):
+                gee._strict_json(bad)
+        self.assertEqual(gee._strict_json(b'{"id":"\\ud83d\\ude00"}')["id"], "\U0001F600")
+
+    def test_unittest_seal_refused_in_production(self):
+        job = {"id": "Q20261207T000000Z-0001", "type": "seal_request", "order": "X-1", "spec": {"path": "s", "sha256": "a" * 64}}
+        with mock.patch.object(gee, "seals_enabled", lambda: True), mock.patch.object(gee, "test_mode", lambda: False), \
+                mock.patch.dict(os.environ, {"GEE_SEAL_MODES": ""}):
+            with self.assertRaises(gee.JobFinal) as e:
+                gee.h_seal(None, job, None, self.tmp, None)
+        self.assertEqual(e.exception.diag["code"], "SEAL_MODE_NOT_ALLOWED")
 
     def test_too_few_scenarios_never_sealed(self):
-        rec = self.receipt(self._scen(order="C3B-FEW", n=2))
+        rec = self.receipt(self._scen(order="C3B-FEW-6eb1", n=2))
         self.assertNotEqual(rec["status"], "done")
-        self.assertFalse(os.path.exists(os.path.join(self.rq, "commitments", "C3B-FEW.json")))
+        self.assertFalse(os.path.exists(os.path.join(self.rq, "commitments", "C3B-FEW-6eb1.json")))
         self.assertIn("BUNDLE_INCOMPLETE", json.dumps(rec))
 
     def test_check_scenarios_rules(self):
