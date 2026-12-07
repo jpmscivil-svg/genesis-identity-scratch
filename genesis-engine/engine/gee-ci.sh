@@ -119,7 +119,8 @@ put_secret() { # name repo  (value on stdin)
   ghx secret set "$1" -R "$2" >/dev/null || fail "could not store secret $1 in $2 (does ENGINE_TOKEN have 'Secrets: read and write' on it?)"; say "secret $1 stored in $2"; }
 restore_auth() {
   [ -n "$S_AUTH" ] || return 1
-  ACCT="$(printf '%s' "$S_AUTH" | clean python3 -I -c 'import json,sys; print(json.load(sys.stdin)["tokens"]["account_id"])')" || fail "stored sign-in has no account id"
+  ACCT="$(printf '%s' "$S_AUTH" | clean python3 -I -c 'import json,sys; print(json.load(sys.stdin)["tokens"]["account_id"])' 2>/dev/null)" \
+    || { ACCT="no-account-id-in-stored-sign-in"; say "WARNING: stored sign-in has no account id; refreshed sign-ins will NOT be written back"; }
   printf '%s' "$S_AUTH" | sudo -u "$W" -H tee "$WH/auth.json" >/dev/null
   sudo chmod 600 "$WH/auth.json"; }
 save_auth_if_changed() { # $1 = sha before
