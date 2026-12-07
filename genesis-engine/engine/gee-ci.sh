@@ -71,9 +71,10 @@ wcodex() { sudo -n -u "$W" -H env -i PATH="$WPATH" HOME="/home/$W" CODEX_HOME="$
 # Every one of the switched-off features must read false under the worker's own account and config, with the
 # exact binary and flags the engine uses; a failing or unreadable listing stops the run.
 feat="$(wcodex "$CODEX" $DFLAGS features list 2>&1)" || fail "codex features list failed for the worker; refusing to run"
+[ "$MODE" = "check" ] && { echo "--- features as the worker sees them"; echo "$feat" | tr -s ' ' | head -60; echo "--- mcp list"; wcodex "$CODEX" $DFLAGS mcp list 2>&1 | head -5 || true; }
 for f in $DISABLED; do
   if echo "$feat" | grep -Eq "^$f[[:space:]]"; then
-    echo "$feat" | grep -Eq "^$f[[:space:]].*false[[:space:]]*$" || fail "Codex feature '$f' is not switched off for the worker; refusing to run"
+    echo "$feat" | grep -Eq "^$f[[:space:]].*false[[:space:]]*$" || fail "Codex feature '$f' is not switched off for the worker: '$(echo "$feat" | grep -E "^$f[[:space:]]" | tr -s ' ' | head -1)'; refusing to run"
   fi
 done
 for f in apps plugins computer_use browser_use; do
