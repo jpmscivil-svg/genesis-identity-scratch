@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Genesis Execution Engine (GEE) v0.4.
+"""Genesis Execution Engine (GEE) v0.6.
 
 A job queue that lives in a directory of a git repository. `git push` atomicity is
 the lock. The engine does all deterministic administration (claiming, hashing,
@@ -21,7 +21,7 @@ ORDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 CIPHER = "openssl aes-256-cbc pbkdf2 iter 200000 md sha256"
 SCRUBBED_ENV = ("SEAL_MASTER_KEY", "REVIEW_TOKEN", "GEE_PASS", "GH_TOKEN", "GITHUB_TOKEN", "ENGINE_TOKEN", "DOORBELL_TOKEN",
                 "CODEX_AUTH_JSON", "QUEUE_TOKEN")
-ENGINE_VERSION = "gee 0.5.2"
+ENGINE_VERSION = "gee 0.6"
 # The worker signs in with the founder's ChatGPT account. Codex then offers that account's connected apps
 # (GitHub incl. review/merge, Gmail, Drive, ...) and other agentic surfaces. None of that may reach a worker:
 # every one is switched off on each call, and a run whose log shows any app/MCP tool call is discarded.
@@ -201,6 +201,12 @@ def child_env(extra=None):
     return env
 
 
+def shared_worker_allowed():
+    """Several Codex jobs in one wave share the single worker account, so each could read or alter the others'
+    work folders. Off unless the founder's workflow sets GEE_SHARED_WORKER=allow (test mode: allowed)."""
+    return test_mode() or not worker_user() or os.environ.get("GEE_SHARED_WORKER") == "allow"
+
+
 def worker_user():
     """OS-level wall: every process that runs model-driven code (codex exec) runs as this unix account, with an
     empty environment, so it cannot read the engine's environment, tokens or queue clone. Required outside tests."""
@@ -361,6 +367,45 @@ def as_user(user, cmd, timeout, extra_env=None, net=True, cwd=None):
     return ["sudo", "-n", "unshare", "--net", "--", "runuser", "-u", user, "--"] + inner
 
 
+CHILD_OUT_CAP = 64 * 1024 * 1024   # stdout (Codex's JSONL log); more than this is refused, never cut silently
+CHILD_ERR_CAP = 4 * 1024 * 1024
+
+
+def _reader(stream, cap, box):
+    """Read a pipe to its end; keep at most `cap` bytes, count the rest (the child never blocks on a full pipe)."""
+    buf, total = bytearray(), 0
+    try:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if len(buf) < cap:
+                buf += chunk[:cap - len(buf)]
+    except (OSError, ValueError):
+        pass
+    box.append((bytes(buf), total > cap))
+
+
+def _communicate(p, timeout):
+    """Like Popen.communicate, but with bounded memory. Returns (out, err, truncated) or raises TimeoutExpired."""
+    boxes = ([], [])
+    ts_ = [threading.Thread(target=_reader, args=(p.stdout, CHILD_OUT_CAP, boxes[0]), daemon=True),
+           threading.Thread(target=_reader, args=(p.stderr, CHILD_ERR_CAP, boxes[1]), daemon=True)]
+    for t in ts_:
+        t.start()
+    p.wait(timeout=timeout)
+    for t in ts_:
+        t.join(15)   # bounded: a surviving descendant holding a pipe must not hang the engine
+    for f in (p.stdout, p.stderr):
+        try:
+            f.close()
+        except OSError:
+            pass
+    (out, t1), (err, t2) = (boxes[0] or [(b"", True)])[0], (boxes[1] or [(b"", True)])[0]
+    return out, err, t1 or t2
+
+
 def run_child(cmd, cwd, timeout, env=None, user=None, net=True, extra_env=None):
     """Run a child in its own process group; kill the whole group on timeout. With `user`, the child runs as
     that account inside a folder only it can use, and the folder is handed back before this returns."""
@@ -375,7 +420,7 @@ def run_child(cmd, cwd, timeout, env=None, user=None, net=True, extra_env=None):
         p = subprocess.Popen(cmd, cwd="/" if user else cwd, env=env if env is not None else child_env(), stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         try:
-            out, err = p.communicate(timeout=timeout_outer)
+            out, err, truncated = _communicate(p, timeout_outer)
             if user and p.returncode == 137:   # killed by the inner `timeout`
                 raise ExecError("TIMEOUT", "executor exceeded timeout of %ss" % timeout, outcome="timeout")
         except subprocess.TimeoutExpired:
@@ -385,14 +430,15 @@ def run_child(cmd, cwd, timeout, env=None, user=None, net=True, extra_env=None):
                 pass
             if user and not gate:
                 kill_user(user)
-            try:   # bounded: a surviving descendant holding a pipe must not hang the engine
-                p.communicate(timeout=15)
+            try:
+                p.wait(timeout=15)
             except subprocess.TimeoutExpired:
-                for f in (p.stdout, p.stderr):
-                    try:
-                        f.close()
-                    except OSError:
-                        pass
+                pass
+            for f in (p.stdout, p.stderr):
+                try:
+                    f.close()
+                except OSError:
+                    pass
             raise ExecError("TIMEOUT", "executor exceeded timeout of %ss" % timeout, outcome="timeout")
     finally:
         if gate:
@@ -402,6 +448,9 @@ def run_child(cmd, cwd, timeout, env=None, user=None, net=True, extra_env=None):
         elif user:
             kill_user(user)   # nothing else of this account may run now: verify it is empty before taking back
             take_back(cwd)
+    if truncated:   # the log is incomplete, so checks that read it (forbidden tools, usage) cannot be trusted
+        raise JobFinal("failed", "CHILD_OUTPUT_TOO_LARGE", "the child wrote more than %d MiB of output; result "
+                       "discarded and Codex stops for this run" % (CHILD_OUT_CAP // 1048576), halt=bool(user))
     return p.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
 
 
@@ -757,6 +806,9 @@ def claim_wave(ctx, limit, uses_codex=False):
                 prs.add(key)
             if uses_codex and ctx.halt_codex and req["type"] in EXECUTOR_TYPES:
                 continue
+            if uses_codex and req["type"] in EXECUTOR_TYPES and not shared_worker_allowed() and \
+                    any(r["type"] in EXECUTOR_TYPES for r, _ in picks):
+                continue   # one worker account: two Codex jobs at once could read or change each other's folder
             if req["type"] in EXCLUSIVE_TYPES:
                 if not picks:   # seal/release run alone
                     picks = [(req, n)]
@@ -782,6 +834,126 @@ def claim_wave(ctx, limit, uses_codex=False):
 
 # ---------------------------------------------------------------- sealing primitives
 REQUIRED_BUNDLE = ("calibration/bad.py", "calibration/good.py", "tests/test_sealed.py")
+SCENARIO_NAME_RE = re.compile(r"^scenarios/[A-Za-z0-9][A-Za-z0-9._-]{0,100}\.json$")
+SCENARIO_LIMITS = {"min_files": (1, 1000), "max_files": (1, 2000), "max_total_bytes": (1024, 16 * 1024 * 1024)}
+
+
+def scenario_contract(job):
+    """The request's bundle_contract, bounded and normalised. Raises blocked(INVALID_FIELDS)."""
+    c = job.get("bundle_contract")
+    if not isinstance(c, dict):
+        raise blocked("INVALID_FIELDS", "scenarios mode needs bundle_contract {min_files, ...}")
+    out = {"min_files": c.get("min_files"), "max_files": c.get("max_files", 500),
+           "max_total_bytes": c.get("max_total_bytes", 4 * 1024 * 1024)}
+    for k, (lo, hi) in SCENARIO_LIMITS.items():
+        v = out[k]
+        if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
+            raise blocked("INVALID_FIELDS", "bundle_contract.%s must be a whole number from %d to %d" % (k, lo, hi))
+    if out["min_files"] > out["max_files"]:
+        raise blocked("INVALID_FIELDS", "bundle_contract.min_files exceeds max_files")
+    keys = c.get("required_keys", [])
+    if not isinstance(keys, list) or len(keys) > 20 or not all(isinstance(k, str) and 0 < len(k) <= 60 for k in keys):
+        raise blocked("INVALID_FIELDS", "bundle_contract.required_keys must be a short list of names")
+    idk = c.get("id_key")
+    if idk is not None and not (isinstance(idk, str) and 0 < len(idk) <= 60):
+        raise blocked("INVALID_FIELDS", "bundle_contract.id_key must be a name")
+    out.update(required_keys=keys, id_key=idk)
+    return out
+
+
+def _strict_json(data):
+    def pairs(items):
+        d = {}
+        for k, v in items:
+            if k in d:
+                raise ValueError("duplicate key")
+            d[k] = v
+        return d
+
+    def no_const(x):
+        raise ValueError("non-standard number %s" % x)
+    return json.loads(data.decode("utf-8"), object_pairs_hook=pairs, parse_constant=no_const)
+
+
+def check_scenarios(bundle, names, contract):
+    """Deterministic well-formedness gate for a scenario bundle: exactly scenarios/*.json, count and size within
+    the contract, every file a strict JSON object (UTF-8, no duplicate keys, no NaN) with the required keys and,
+    if an id key is named, a unique non-empty string id. Says nothing about whether the expectations are right:
+    the observer's reference run after release binds (E1 condition 2)."""
+    bad = [n for n in names if not SCENARIO_NAME_RE.match(n)]
+    if bad:
+        raise ExecError("BUNDLE_EXTRA_FILES", "scenarios mode allows only scenarios/<name>.json (%d other file(s))" % len(bad))
+    if not contract["min_files"] <= len(names) <= contract["max_files"]:
+        raise ExecError("BUNDLE_INCOMPLETE", "bundle holds %d scenario file(s); the contract needs %d to %d"
+                        % (len(names), contract["min_files"], contract["max_files"]))
+    total, ids, problems = 0, set(), {}
+    for n in names:
+        data = read_nofollow(os.path.join(bundle, n), contract["max_total_bytes"] + 1)
+        total += len(data)
+        try:
+            obj = _strict_json(data)
+        except (ValueError, UnicodeDecodeError):
+            problems["not strict JSON"] = problems.get("not strict JSON", 0) + 1
+            continue
+        if not isinstance(obj, dict):
+            problems["not an object"] = problems.get("not an object", 0) + 1
+            continue
+        if any(k not in obj for k in contract["required_keys"]):
+            problems["missing a required key"] = problems.get("missing a required key", 0) + 1
+        if contract["id_key"]:
+            v = obj.get(contract["id_key"])
+            if not isinstance(v, str) or not v or v in ids:
+                problems["missing or repeated id"] = problems.get("missing or repeated id", 0) + 1
+            ids.add(v)
+    if total > contract["max_total_bytes"]:
+        raise ExecError("BUNDLE_TOO_LARGE", "scenario files total %d bytes; the contract allows %d" % (total, contract["max_total_bytes"]))
+    if problems:   # counts only: never a file name or content of a sealed file
+        raise ExecError("BUNDLE_MALFORMED", "scenario files failed the well-formedness gate: %s"
+                        % ", ".join("%s: %d" % kv for kv in sorted(problems.items())))
+    return {"mode": "scenarios", "files_count": len(names), "total_bytes": total, "required_keys": contract["required_keys"],
+            "id_key": contract["id_key"], "gate": "well-formedness only (strict JSON objects, required keys, unique ids, "
+            "count and size within the contract); the specification's reference run by the observer after release binds"}
+
+
+def verbatim_binding(ctx, job, spec, inputs):
+    """E1 condition 1: the seal is made from the observer's seal request verbatim. The original request file is a
+    hash-checked input; its `content` must equal `instructions` byte for byte, and its spec (and public pack, if
+    named) must be inputs of this job with the same sha256."""
+    src = job.get("source_request")
+    if not isinstance(src, dict) or not isinstance(src.get("path"), str) or not SHA64_RE.match(str(src.get("sha256", "")).lower()):
+        raise blocked("INVALID_FIELDS", "scenarios mode needs source_request {path, sha256} (the original seal request)")
+    if not any(isinstance(i, dict) and i.get("path") == src["path"] for i in inputs):
+        raise blocked("INVALID_FIELDS", "source_request must also be listed in inputs")
+    with ctx.lock:
+        full = os.path.realpath(ctx.p(src["path"]))
+        if not full.startswith(ctx.queue + os.sep):
+            raise blocked("INPUT_PATH_ESCAPE", "source_request path leaves the queue")
+        try:
+            raw = read_nofollow(full, 1024 * 1024)
+        except OSError:
+            raise blocked("INPUT_MISSING", "source_request not found")
+    if sha256_hex(raw) != src["sha256"].lower():
+        raise blocked("INPUT_HASH_MISMATCH", "source_request sha256 differs from the request")
+    try:
+        orig = _strict_json(raw)
+    except (ValueError, UnicodeDecodeError):
+        raise blocked("SOURCE_REQUEST_INVALID", "source_request is not strict JSON")
+    if not isinstance(orig, dict) or orig.get("type") != "seal_request":
+        raise blocked("SOURCE_REQUEST_INVALID", "source_request is not a seal_request")
+    if orig.get("content") != job.get("instructions"):
+        raise blocked("NOT_VERBATIM", "instructions differ from the source request's content")
+    have = {str(i.get("sha256", "")).lower() for i in inputs if isinstance(i, dict)}
+    for field in ("spec", "public_pack"):
+        want = (orig.get(field) or {}).get("sha256") if isinstance(orig.get(field), dict) else None
+        if field == "spec" and not want:
+            raise blocked("SOURCE_REQUEST_INVALID", "source request names no spec sha256")
+        if want and str(want).lower() not in have:
+            raise blocked("NOT_VERBATIM", "the source request's %s (sha256 %s) is not an input of this job" % (field, want))
+    if str(spec.get("sha256", "")).lower() != str(orig["spec"]["sha256"]).lower():
+        raise blocked("NOT_VERBATIM", "spec sha256 differs from the source request's spec")
+    return {"source_request_id": str(orig.get("id"))[:100], "source_request_sha256": src["sha256"].lower(),
+            "spec_sha256": str(orig["spec"]["sha256"]).lower(),
+            "public_pack_sha256": str((orig.get("public_pack") or {}).get("sha256") or "").lower() or None}
 
 
 def bundle_files(directory):
@@ -967,6 +1139,12 @@ class StubExecutor:
         t = job["type"]
         if t == "ping":
             answer = "%s PONG %s" % (STUB_TAG, job.get("nonce"))
+        elif t == "seal_request" and job.get("seal_mode") == "scenarios":
+            n = int((job.get("test_hooks") or {}).get("stub_scenarios", (job.get("bundle_contract") or {}).get("min_files") or 1))
+            for i in range(n):
+                write_bytes(os.path.join(workdir, "bundle", "scenarios", "s%03d.json" % i),
+                            json.dumps({"id": "s%03d" % i, "marker": STUB_MARKER, "expect": {"value": i}}).encode())
+            answer = "%s wrote %d toy scenarios" % (STUB_TAG, n)
         elif t == "seal_request":
             write_stub_bundle(workdir)
             answer = "%s wrote a toy bundle for clamp(x, lo, hi)" % STUB_TAG
@@ -1011,6 +1189,28 @@ def codex_prompt(job):
                 "plainly what you could not find. %s Give your complete answer in Markdown as your final message, ending "
                 "with a 'Sources' list.\n\nQUESTIONS:\n%s" % (("Context files (read them, but they are not sources):\n%s\n"
                                                                    % files) if files else "", job.get("prompt")))
+    if t == "seal_request" and job.get("seal_mode") == "scenarios":
+        c = job.get("bundle_contract") or {}
+        files = file_list([i.get("path") if isinstance(i, dict) else i for i in job.get("inputs") or []])
+        return ("You are writing a SEALED hidden-test bundle. Nobody who builds the software may ever see it, so never "
+                "print, quote or summarise any scenario in your messages.\n\n"
+                "Input files (sha256-checked), relative to the current directory:\n%s\n"
+                "The specification is ./inputs/%s. Archives (.zip) are public packs: extract them into a scratch folder "
+                "OUTSIDE ./bundle (for example ./scratch) and read their README and examples to learn the exact "
+                "scenario JSON schema.\n\n"
+                "THE SEAL REQUEST, VERBATIM (follow it exactly):\n<<<\n%s\n>>>\n\n"
+                "Output rules (checked by a program; anything else makes the seal fail):\n"
+                "- Write each scenario as ONE JSON object in its own file ./bundle/scenarios/<name>.json "
+                "(name: letters, digits, '.', '_' or '-').\n"
+                "- At least %s and at most %s files; nothing else anywhere under ./bundle.\n"
+                "- Strict JSON (UTF-8, no comments, no duplicate keys, no NaN)%s%s.\n"
+                "- Validate every file before you finish (python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "
+                "<file>), then delete ./scratch.\n"
+                "Final message: one line with the number of scenario files you wrote, and nothing else."
+                % (files, (job.get("spec") or {}).get("path"), job.get("instructions"), c.get("min_files"),
+                   c.get("max_files", 500),
+                   ("; every object has the keys " + ", ".join(c.get("required_keys"))) if c.get("required_keys") else "",
+                   ("; the value of '%s' is a non-empty string, unique across files" % c["id_key"]) if c.get("id_key") else ""))
     if t == "seal_request":
         return ("Read the specification at ./inputs/%s. Create exactly these three files in the current directory and "
                 "nothing else:\n"
@@ -1246,6 +1446,7 @@ def h_synthetic(ctx, job, claim, wd, ex):
 
 # ---------------------------------------------------------------- codex_review_request (deterministic, no AI)
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+SHA64_RE = re.compile(r"^[0-9a-f]{64}$")
 REVIEW_PHRASE = "@codex review"
 
 
@@ -1346,10 +1547,24 @@ def seals_enabled():
 def h_seal(ctx, job, claim, wd, ex):
     if not seals_enabled():
         raise blocked("SEALS_DISABLED", "seal creation is switched off in the founder's engine workflow (GEE_SEALS)")
-    order, spec = order_of(job), job.get("spec")
+    order, spec, mode = order_of(job), job.get("spec"), job.get("seal_mode", "unittest")
     if not isinstance(spec, dict) or not spec.get("sha256"):
         raise blocked("INVALID_FIELDS", "seal_request needs spec {path, sha256}")
-    seen = copy_inputs(ctx, wd, [spec])
+    if mode not in ("unittest", "scenarios"):
+        raise blocked("INVALID_FIELDS", "seal_mode must be unittest or scenarios")
+    binding, contract = None, None
+    if mode == "scenarios":
+        inputs = job.get("inputs")
+        if not isinstance(inputs, list) or not all(isinstance(i, dict) and i.get("sha256") for i in inputs) or \
+                not any(i.get("path") == spec.get("path") and str(i.get("sha256")).lower() == str(spec["sha256"]).lower() for i in inputs):
+            raise blocked("INVALID_FIELDS", "scenarios mode needs inputs [{path, sha256}] including the spec")
+        if not isinstance(job.get("instructions"), str) or not job["instructions"].strip() or len(job["instructions"]) > 20000:
+            raise blocked("INVALID_FIELDS", "scenarios mode needs the seal request's content as `instructions`")
+        contract = scenario_contract(job)
+        binding = verbatim_binding(ctx, job, spec, inputs)
+        seen = copy_inputs(ctx, wd, inputs)
+    else:
+        seen = copy_inputs(ctx, wd, [spec])
     key = os.environ.get("SEAL_MASTER_KEY")
     if not key:
         raise blocked("SEAL_KEY_MISSING", "SEAL_MASTER_KEY is not set for this worker")
@@ -1366,17 +1581,22 @@ def h_seal(ctx, job, claim, wd, ex):
                                         "of this request); it is never re-sealed" % order)
     r = {"usage": None, "model": None, "executor_version": None}
     if commitment is None:   # otherwise: an earlier attempt of this same request sealed, then died; only re-check
-        r = ex.run(job, wd, job.get("timeout_s", 600))
+        t0 = ts(now())
+        r = dict(ex.run(job, wd, job.get("timeout_s", 600)), started_at=t0)
+        r["finished_at"] = ts(now())
         bundle = os.path.join(wd, "bundle")
         if not os.path.isdir(bundle) or os.path.islink(bundle):
             raise ExecError("BUNDLE_INCOMPLETE", "executor did not produce a bundle folder")
         names = bundle_files(bundle)
-        missing = [n for n in REQUIRED_BUNDLE if n not in names]
-        extra = [n for n in names if n not in REQUIRED_BUNDLE]
-        if missing or extra:
-            raise ExecError("BUNDLE_INCOMPLETE" if missing else "BUNDLE_EXTRA_FILES",
-                            "bundle must hold exactly %s (missing %d, extra %d)" % (", ".join(REQUIRED_BUNDLE), len(missing), len(extra)))
-        calibration = calibrate(bundle)
+        if mode == "scenarios":
+            calibration = check_scenarios(bundle, names, contract)
+        else:
+            missing = [n for n in REQUIRED_BUNDLE if n not in names]
+            extra = [n for n in names if n not in REQUIRED_BUNDLE]
+            if missing or extra:
+                raise ExecError("BUNDLE_INCOMPLETE" if missing else "BUNDLE_EXTRA_FILES",
+                                "bundle must hold exactly %s (missing %d, extra %d)" % (", ".join(REQUIRED_BUNDLE), len(missing), len(extra)))
+            calibration = calibrate(bundle)
         plain = build_tar(bundle, names)
         nonce = secrets.token_hex(8)
         blob = openssl_crypt(plain, derive_passphrase(key, order, nonce))
@@ -1386,7 +1606,9 @@ def h_seal(ctx, job, claim, wd, ex):
                       "bytes": len(blob), "sealed_at": ts(now()), "sealed_by": ctx.worker_id, "request_id": job["id"],
                       "request_sha256": digest, "spec_sha256": str(spec.get("sha256")).lower(), "engine": ENGINE_VERSION,
                       "executor_version": r.get("executor_version"), "model": r.get("model"),
-                      "custody": os.environ.get("GEE_CUSTODY", "unspecified"), "calibration": calibration}
+                      "custody": os.environ.get("GEE_CUSTODY", "unspecified"), "calibration": calibration,
+                      "seal_mode": mode, "source": binding, "codex_started_at": r.get("started_at"),
+                      "codex_finished_at": r.get("finished_at")}
         # written only by the transaction that actually ran Codex, layout checks and calibration; a resume (or a
         # relabelled commitment) must carry it, and nobody without the sealing key can make it
         commitment["commit_mac"] = commit_mac(key, commitment)
@@ -1410,7 +1632,11 @@ def h_seal(ctx, job, claim, wd, ex):
                 raise blocked("ALREADY_SEALED", "order %s was sealed by another worker meanwhile" % order)
     check = retrieval_check(ctx, order, commitment, key)
     out = {"result": {"order": order, "P": commitment["P"], "E": commitment["E"], "nonce": commitment["nonce"],
-                      "calibration": commitment.get("calibration"), "retrieval_check": check},
+                      "calibration": commitment.get("calibration"), "retrieval_check": check,
+                      "seal_mode": commitment.get("seal_mode", "unittest"), "source": commitment.get("source"),
+                      "codex_model": commitment.get("model"), "codex_version": commitment.get("executor_version"),
+                      "codex_started_at": commitment.get("codex_started_at"),
+                      "codex_finished_at": commitment.get("codex_finished_at")},
            "artifacts": [{"path": "bundles/%s-bundle.enc" % order, "sha256": commitment["E"], "bytes": commitment["bytes"]}],
            "usage": r.get("usage"), "model": r.get("model") or commitment.get("model"),
            "executor_version": r.get("executor_version") or commitment.get("executor_version"), "inputs": seen}
@@ -1423,6 +1649,8 @@ def h_seal(ctx, job, claim, wd, ex):
 def commit_mac(key, c):
     msg = "gee-commit-v1|" + "|".join(str(c.get(k)) for k in ("order", "request_id", "request_sha256", "spec_sha256",
                                                                "P", "E", "nonce", "engine"))
+    if c.get("seal_mode", "unittest") != "unittest" or c.get("source"):   # v0.6 fields are covered too
+        msg += "|v06|%s|%s" % (c.get("seal_mode"), json.dumps(c.get("source"), sort_keys=True))
     return hmac.new(hashlib.sha256(("gee-commit-mac|" + key).encode()).digest(), msg.encode(), hashlib.sha256).hexdigest()
 
 
@@ -1438,16 +1666,31 @@ def freeze_line(order, P, repo, pr, head):
     return "GENESIS FREEZE order=%s commitment=%s repo=%s pr=%d head=%s" % (order, P, repo, pr, head)
 
 
+FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+
+
 def plain_lines(body):
-    """Body lines outside ``` / ~~~ code fences and not quoted (> ...): a quoted or pasted example is not a freeze."""
-    out, fence = [], False
-    for l in body.splitlines():
-        t = l.strip()
-        if t.startswith("```") or t.startswith("~~~"):
-            fence = not fence
+    """Body lines a reader sees as ordinary text: not inside a code fence (``` or ~~~, up to 3 spaces of indent,
+    closed only by the same character at least as long), not indented code (4+ spaces or a tab), not quoted
+    (> ...), not inside an HTML comment or a <pre>/<code>/<details> block. A pasted example is never a freeze."""
+    body = re.sub(r"<!--.*?(-->|\Z)", "", body.replace("\r\n", "\n").replace("\r", "\n"), flags=re.S)
+    body = re.sub(r"<(pre|code|details)\b.*?(</\1\s*>|\Z)", "", body, flags=re.S | re.I)
+    out, fence = [], None
+    for l in body.split("\n"):
+        m = FENCE_RE.match(l)
+        if fence:
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not l.strip()[len(m.group(1)):].strip():
+                fence = None
             continue
-        if not fence and not t.startswith(">"):
-            out.append(t)
+        if m:
+            fence = m.group(1)
+            continue
+        if l.startswith("\t") or l.startswith("    "):
+            continue
+        t = l.strip()
+        if t.startswith(">"):
+            continue
+        out.append(t)
     return out
 
 
@@ -1690,7 +1933,7 @@ def status_rows(queue):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="gee.py", description="Genesis Execution Engine v0.4")
+    ap = argparse.ArgumentParser(prog="gee.py", description="Genesis Execution Engine v0.6")
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
     r.add_argument("--queue", required=True)

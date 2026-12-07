@@ -107,10 +107,25 @@ data = os.read(fd, 65537)
 j = json.loads(data)
 if not isinstance(j, dict) or not isinstance(j.get("tokens"), dict) or j.get("OPENAI_API_KEY"):
     sys.exit("not a ChatGPT-plan sign-in file")
-acct = j["tokens"].get("account_id")
-import re
-if not isinstance(acct, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{6,200}", acct) or \
-        (want_acct != "BOOTSTRAP-FIRST-SIGN-IN" and acct != want_acct):
+import base64, re
+def ident(j):   # account id + the id token's subject, email and ChatGPT account claim, which must agree
+    t = j["tokens"]; acct = t.get("account_id")
+    if not isinstance(acct, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{6,200}", acct):
+        return None
+    sub = email = "-"
+    tok = t.get("id_token")
+    if isinstance(tok, str) and tok.count(".") == 2:
+        try:
+            seg = tok.split(".")[1]; c = json.loads(base64.urlsafe_b64decode(seg + "=" * (-len(seg) % 4)))
+        except ValueError:
+            return None
+        claim = (c.get("https://api.openai.com/auth") or {}).get("chatgpt_account_id") if isinstance(c, dict) else None
+        if claim is not None and claim != acct:
+            return None
+        sub, email = str(c.get("sub", "-")), str(c.get("email", "-"))
+    return "%s|%s|%s" % (acct, sub, email)
+got = ident(j)
+if got is None or (want_acct != "BOOTSTRAP-FIRST-SIGN-IN" and got != want_acct):
     sys.exit("sign-in file is for a different or unknown account")   # never promote someone else's sign-in
 sys.stdout.buffer.write(data)
 PY
@@ -119,10 +134,23 @@ ACCT=""   # the approved account: taken from the stored founder sign-in, never f
 auth_sha() { quiesce; read_auth "$ACCT" 2>/dev/null | sha256sum | cut -d' ' -f1; }
 put_secret() { # name repo  (value on stdin)
   ghx secret set "$1" -R "$2" >/dev/null || fail "could not store secret $1 in $2 (does ENGINE_TOKEN have 'Secrets: read and write' on it?)"; say "secret $1 stored in $2"; }
+IDENT_PY='
+import base64, json, re, sys
+j = json.load(sys.stdin); t = j["tokens"]; acct = t["account_id"]
+assert isinstance(acct, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{6,200}", acct)
+sub = email = "-"
+tok = t.get("id_token")
+if isinstance(tok, str) and tok.count(".") == 2:
+    seg = tok.split(".")[1]; c = json.loads(base64.urlsafe_b64decode(seg + "=" * (-len(seg) % 4)))
+    claim = (c.get("https://api.openai.com/auth") or {}).get("chatgpt_account_id")
+    assert claim is None or claim == acct
+    sub, email = str(c.get("sub", "-")), str(c.get("email", "-"))
+print("%s|%s|%s" % (acct, sub, email))'
 restore_auth() {
   [ -n "$S_AUTH" ] || return 1
-  ACCT="$(printf '%s' "$S_AUTH" | clean python3 -I -c 'import json,re,sys; a=json.load(sys.stdin)["tokens"]["account_id"]; assert isinstance(a,str) and re.fullmatch(r"[A-Za-z0-9_.:-]{6,200}",a); print(a)' 2>/dev/null)" \
-    || { ACCT="no-account-id-in-stored-sign-in"; say "WARNING: stored sign-in has no account id; refreshed sign-ins will NOT be written back"; }
+  # identity pinned from the STORED founder sign-in: account id + id-token subject + email (never from the worker)
+  ACCT="$(printf '%s' "$S_AUTH" | clean python3 -I -c "$IDENT_PY" 2>/dev/null)" \
+    || { ACCT="no-identity-in-stored-sign-in"; say "WARNING: stored sign-in has no usable identity; refreshed sign-ins will NOT be written back"; }
   printf '%s' "$S_AUTH" | sudo -u "$W" -H tee "$WH/auth.json" >/dev/null
   sudo chmod 600 "$WH/auth.json"; }
 save_auth_if_changed() { # $1 = sha before
@@ -151,8 +179,8 @@ if [ "$MODE" = "setup" ]; then
     wcodex timeout "${GEE_LOGIN_TIMEOUT:-900}" "$CODEX" login --device-auth </dev/null || fail "sign-in by code did not complete (not approved in time, or device-code sign-in is switched off for this ChatGPT account)."
     quiesce; data="$(read_auth BOOTSTRAP-FIRST-SIGN-IN)" || fail "sign-in finished but the credential file is missing, or is an API-key (billed) sign-in; nothing saved."
     printf '%s' "$data" | grep -q '"refresh_token"' || say "WARNING: the sign-in file has no refresh token; it may stop working after some days"
-    ACCT="$(printf '%s' "$data" | clean python3 -I -c 'import json,re,sys; a=json.load(sys.stdin)["tokens"]["account_id"]; assert isinstance(a,str) and re.fullmatch(r"[A-Za-z0-9_.:-]{6,200}",a); print(a)' 2>/dev/null)" \
-      || fail "the new sign-in has no valid account id; nothing saved"
+    ACCT="$(printf '%s' "$data" | clean python3 -I -c "$IDENT_PY" 2>/dev/null)" \
+      || fail "the new sign-in has no valid identity; nothing saved"
     printf '%s' "$data" | put_secret CODEX_AUTH_JSON "$ENGINE_REPO"; before="$(auth_sha)"
   fi
   if [ -z "$S_SEAL" ]; then clean openssl rand -hex 32 | put_secret SEAL_MASTER_KEY "$ENGINE_REPO"; else say "sealing master key already stored; keeping it"; fi
@@ -178,6 +206,9 @@ git -C "$work/q" config user.name "genesis-engine[bot]"; git -C "$work/q" config
 export GEE_WORKER_USER="$W" GEE_CALIB_USER="$C" GEE_WORKER_CODEX_HOME="$WH" GEE_WORKER_PATH="$WPATH" GEE_CODEX_BIN="$CODEX"
 export GEE_FREEZE_AUTHORS="${GEE_FREEZE_AUTHORS:-}"   # set in the founder's workflow; empty = releases refused
 export GEE_REVIEW_REPOS="${GEE_REVIEW_REPOS:-}"
+export GEE_SEALS="${GEE_SEALS:-off}"                 # founder switch: seal creation only when the workflow says on
+export GEE_SHARED_WORKER="${GEE_SHARED_WORKER:-}"   # empty = one Codex job at a time (no shared worker account)
+[ -n "${GEE_CODEX_MODEL:-}" ] && export GEE_CODEX_MODEL   # optional pinned model name, recorded in receipts
 export GEE_CUSTODY="founder-only repository secret in $ENGINE_REPO; Claude has no access to that repository"
 rc=0
 SEAL_MASTER_KEY="$S_SEAL" REVIEW_TOKEN="$S_REVIEW" python3 -I "$HERE/gee.py" run --queue "$work/q/$QUEUE_DIR" --executor codex --max-parallel "${GEE_PARALLEL:-2}" --drain \

@@ -838,3 +838,121 @@ class HardeningV052Test(unittest.TestCase):
             g = gee.WaveGate(1, "w")
             g.arrive(None)
         self.assertIsNotNone(g.error)
+
+
+class SealScenariosV06Test(Base):
+    """v0.6: verbatim scenario seals (SB-1 E1 condition 1), plus the residual fixes."""
+    CONTENT = "At least 3 sealed scenarios in the public driver's JSON schema covering K1-K2."
+
+    def _scen(self, order="C3B-TEST", content=None, instructions=None, spec_sha=None, n=None, contract=None):
+        spec_sha = spec_sha or hashlib.sha256(SPEC).hexdigest()
+        pack = b"PK-fake-public-pack"
+        orig = {"id": "Q20261207T153525Z-6eb1", "type": "seal_request", "content": content or self.CONTENT,
+                "spec": {"name": "s.md", "sha256": hashlib.sha256(SPEC).hexdigest()},
+                "public_pack": {"name": "p.zip", "sha256": hashlib.sha256(pack).hexdigest()}}
+        src = json.dumps(orig, indent=2).encode()
+        ins = [{"path": "inputs/x/s.md", "sha256": hashlib.sha256(SPEC).hexdigest()},
+               {"path": "inputs/x/p.zip", "sha256": hashlib.sha256(pack).hexdigest()},
+               {"path": "inputs/x/src.json", "sha256": hashlib.sha256(src).hexdigest()}]
+        hooks = {"stub_scenarios": n} if n is not None else {}
+        r = self.req("seal_request", order=order, seal_mode="scenarios", spec={"path": "inputs/x/s.md", "sha256": spec_sha},
+                     inputs=ins, instructions=instructions if instructions is not None else (content or self.CONTENT),
+                     source_request={"path": "inputs/x/src.json", "sha256": hashlib.sha256(src).hexdigest()},
+                     bundle_contract=contract or {"min_files": 3, "required_keys": ["id", "expect"], "id_key": "id"},
+                     max_attempts=1, **({"test_hooks": hooks} if hooks else {}))
+        rid = self.submit(r, files={"inputs/x/s.md": SPEC, "inputs/x/p.zip": pack, "inputs/x/src.json": src})
+        with mock.patch.dict(os.environ, {"SEAL_MASTER_KEY": KEY}):
+            self.work(self.clone("sealer-%s-%d" % (order, self.n)))
+        return rid
+
+    def test_scenario_seal_roundtrip_verbatim_and_secret(self):
+        rid = self._scen()
+        rec = self.receipt(rid)
+        self.assertEqual(rec["status"], "done", rec)
+        res = rec["result"]
+        self.assertEqual((res["seal_mode"], res["calibration"]["files_count"]), ("scenarios", 3))
+        self.assertEqual(res["source"]["source_request_id"], "Q20261207T153525Z-6eb1")
+        self.assertTrue(res["retrieval_check"]["e_check"] and res["retrieval_check"]["p_check"])
+        for k in ("codex_started_at", "codex_finished_at", "codex_version"):
+            self.assertIn(k, res)
+        c = gee.read_json(os.path.join(self.rq, "commitments", "C3B-TEST.json"))
+        self.assertEqual(c["commit_mac"], gee.commit_mac(KEY, c))
+        forged = dict(c, source=dict(c["source"], spec_sha256="0" * 64))
+        self.assertNotEqual(gee.commit_mac(KEY, forged), c["commit_mac"])
+        hay = subprocess.run(["git", "log", "-p", "--all", "--binary"], cwd=self.remote, capture_output=True).stdout
+        self.assertNotIn(gee.STUB_MARKER.encode(), hay)
+        with open(os.path.join(self.rq, "bundles", "C3B-TEST-bundle.enc"), "rb") as f:
+            plain = gee.openssl_crypt(f.read(), gee.derive_passphrase(KEY, "C3B-TEST", c["nonce"]), decrypt=True)
+        self.assertIn(b"scenarios/s000.json", plain)
+
+    def test_not_verbatim_refused(self):
+        rec = self.receipt(self._scen(order="C3B-NV", instructions="something else"))
+        self.assertEqual((rec["status"], rec["diagnostic"]["code"]), ("blocked", "NOT_VERBATIM"))
+        rec = self.receipt(self._scen(order="C3B-NV2", spec_sha="a" * 64))
+        self.assertEqual(rec["status"], "blocked")
+        self.assertIn(rec["diagnostic"]["code"], ("INVALID_FIELDS", "NOT_VERBATIM"))
+        self.assertFalse(os.path.exists(os.path.join(self.rq, "commitments", "C3B-NV.json")))
+
+    def test_too_few_scenarios_never_sealed(self):
+        rec = self.receipt(self._scen(order="C3B-FEW", n=2))
+        self.assertNotEqual(rec["status"], "done")
+        self.assertFalse(os.path.exists(os.path.join(self.rq, "commitments", "C3B-FEW.json")))
+        self.assertIn("BUNDLE_INCOMPLETE", json.dumps(rec))
+
+    def test_check_scenarios_rules(self):
+        d = tempfile.mkdtemp(dir=self.tmp)
+        con = {"min_files": 2, "max_files": 5, "max_total_bytes": 4096, "required_keys": ["id"], "id_key": "id"}
+        gee.write_bytes(os.path.join(d, "scenarios", "a.json"), b'{"id":"a"}')
+        gee.write_bytes(os.path.join(d, "scenarios", "b.json"), b'{"id":"a"}')
+        with self.assertRaises(gee.ExecError) as e:
+            gee.check_scenarios(d, gee.bundle_files(d), con)
+        self.assertEqual(e.exception.diag["code"], "BUNDLE_MALFORMED")
+        self.assertNotIn("a.json", e.exception.diag["message"])
+        gee.write_bytes(os.path.join(d, "scenarios", "b.json"), b'{"id":"b","id":"c"}')
+        with self.assertRaises(gee.ExecError):
+            gee.check_scenarios(d, gee.bundle_files(d), con)
+        gee.write_bytes(os.path.join(d, "scenarios", "b.json"), b'{"id":"b","x":NaN}')
+        with self.assertRaises(gee.ExecError):
+            gee.check_scenarios(d, gee.bundle_files(d), con)
+        gee.write_bytes(os.path.join(d, "scenarios", "b.json"), b'{"id":"b"}')
+        self.assertEqual(gee.check_scenarios(d, gee.bundle_files(d), con)["files_count"], 2)
+        gee.write_bytes(os.path.join(d, "notes.txt"), b"x")
+        with self.assertRaises(gee.ExecError) as e:
+            gee.check_scenarios(d, gee.bundle_files(d), con)
+        self.assertEqual(e.exception.diag["code"], "BUNDLE_EXTRA_FILES")
+
+    def test_contract_bounds(self):
+        for bad in ({"min_files": 0}, {"min_files": 5, "max_files": 3}, {"min_files": True}, {"min_files": 3, "required_keys": "id"}):
+            with self.assertRaises(gee.JobFinal):
+                gee.scenario_contract({"bundle_contract": bad})
+
+    def test_freeze_parser_gaps_closed(self):
+        line = gee.freeze_line("WO-X", "p" * 64, "o/r", 5, "a" * 40)
+        self.assertIn(line, gee.plain_lines("intro\r\n" + line + "\r\n"))
+        for body in ("    " + line, "\t" + line, "<!-- " + line + " -->", "<!--\n" + line + "\n-->",
+                     "~~~~\n" + line + "\n~~~\n~~~~", "  ```\n" + line + "\n  ```", "<pre>\n" + line + "\n</pre>",
+                     "<details><summary>x</summary>\n" + line + "\n</details>", "   > " + line,
+                     "````\n```\n" + line + "\n````"):
+            self.assertNotIn(line, gee.plain_lines(body), body)
+        self.assertIn(line, gee.plain_lines("```\ncode\n```\n" + line))
+
+    def test_child_output_is_bounded(self):
+        with mock.patch.object(gee, "CHILD_OUT_CAP", 1000):
+            with self.assertRaises(gee.JobFinal) as e:
+                gee.run_child([sys.executable, "-c", "import sys; sys.stdout.write('x' * 200000)"], self.tmp, 30)
+        self.assertEqual(e.exception.diag["code"], "CHILD_OUTPUT_TOO_LARGE")
+        rc, out, _ = gee.run_child([sys.executable, "-c", "print('hi')"], self.tmp, 30)
+        self.assertEqual((rc, out.strip()), (0, "hi"))
+
+    def test_one_codex_job_per_wave_unless_allowed(self):
+        a = self.submit(self.req("ping", nonce="1"), self.req("ping", nonce="2"))
+        w = self.clone("wave")
+        ctx = gee.Ctx(w)
+        ctx.preflight()
+        with mock.patch.object(gee, "shared_worker_allowed", lambda: False):
+            claimed, _ = gee.claim_wave(ctx, 2, uses_codex=True)
+        self.assertEqual(len(claimed), 1)
+        with mock.patch.dict(os.environ, {"GEE_TEST_MODE": "0", "GEE_WORKER_USER": "w"}):
+            self.assertFalse(gee.shared_worker_allowed())
+            os.environ["GEE_SHARED_WORKER"] = "allow"
+            self.assertTrue(gee.shared_worker_allowed())
