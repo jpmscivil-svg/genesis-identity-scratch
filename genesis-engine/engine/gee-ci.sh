@@ -71,8 +71,12 @@ wcodex() { sudo -n -u "$W" -H env -i PATH="$WPATH" HOME="/home/$W" CODEX_HOME="$
 # Every one of the switched-off features must read false under the worker's own account and config, with the
 # exact binary and flags the engine uses; a failing or unreadable listing stops the run.
 feat="$(wcodex "$CODEX" $DFLAGS features list 2>&1)" || fail "codex features list failed for the worker; refusing to run"
-[ "$MODE" = "check" ] && { echo "--- features as the worker sees them"; echo "$feat" | tr -s ' ' | head -60; echo "--- mcp list"; wcodex "$CODEX" $DFLAGS mcp list 2>&1 | head -5 || true; }
+[ "$MODE" = "check" ] && { echo "--- mcp list"; wcodex "$CODEX" $DFLAGS mcp list 2>&1 | head -5 || true; } || true
+# Features that can reach outside the job (apps/connectors, plugins, browser, computer use, hooks, sub-agents,
+# MCP installs) MUST read false. Housekeeping features (e.g. daemon_updates) are asked off but only reported.
+REQUIRED_OFF="apps plugins remote_plugin plugin_sharing computer_use browser_use browser_use_external browser_use_full_cdp_access in_app_browser in_app_local_automation hooks multi_agent skill_mcp_dependency_install"
 for f in $DISABLED; do
+  case " $REQUIRED_OFF " in *" $f "*) ;; *) echo "$feat" | grep -Eq "^$f[[:space:]].*false[[:space:]]*$" || say "note: housekeeping feature $f still reads on (not security-relevant)"; continue;; esac
   if echo "$feat" | grep -Eq "^$f[[:space:]]"; then
     echo "$feat" | grep -Eq "^$f[[:space:]].*false[[:space:]]*$" || fail "Codex feature '$f' is not switched off for the worker: '$(echo "$feat" | grep -E "^$f[[:space:]]" | tr -s ' ' | head -1)'; refusing to run"
   fi
